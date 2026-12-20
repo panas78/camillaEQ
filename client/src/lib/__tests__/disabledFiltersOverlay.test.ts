@@ -10,6 +10,7 @@ import {
   clearDisabledFilters,
   getDisabledFiltersForStep,
   remapDisabledFiltersAfterPipelineReorder,
+  shiftDisabledFiltersAfterPipelineChange,
 } from '../disabledFiltersOverlay';
 
 describe('disabledFiltersOverlay', () => {
@@ -158,6 +159,36 @@ describe('disabledFiltersOverlay', () => {
       const disabled = getDisabledFiltersForStep('Filter:ch0:idx3');
       expect(disabled).toHaveLength(2);
       expect(disabled.map(d => d.filterName).sort()).toEqual(['FilterA', 'FilterB']);
+    });
+  });
+  describe('shiftDisabledFiltersAfterPipelineChange', () => {
+    it('shifts every step index when a step is inserted at the head', () => {
+      markFilterDisabled('FilterA', 'Filter:ch0,1:idx0', 1);
+      markFilterDisabled('FilterB', 'Filter:ch0,1:idx2', 0);
+
+      shiftDisabledFiltersAfterPipelineChange(0, 1);
+
+      expect(getDisabledFiltersForStep('Filter:ch0,1:idx1')).toHaveLength(1);
+      expect(getDisabledFiltersForStep('Filter:ch0,1:idx1')[0].filterName).toBe('FilterA');
+      expect(getDisabledFiltersForStep('Filter:ch0,1:idx3')).toHaveLength(1);
+      expect(getDisabledFiltersForStep('Filter:ch0,1:idx0')).toHaveLength(0);
+      expect(getDisabledFiltersForStep('Filter:ch0,1:idx2')).toHaveLength(0);
+    });
+
+    it('leaves steps before the insertion point untouched', () => {
+      markFilterDisabled('FilterA', 'Filter:ch0,1:idx0', 0);
+      markFilterDisabled('FilterB', 'Filter:ch0,1:idx1', 0);
+
+      shiftDisabledFiltersAfterPipelineChange(1, 1);
+
+      expect(getDisabledFiltersForStep('Filter:ch0,1:idx0')).toHaveLength(1);
+      expect(getDisabledFiltersForStep('Filter:ch0,1:idx2')).toHaveLength(1);
+    });
+
+    it('is a no-op for delta 0', () => {
+      markFilterDisabled('FilterA', 'Filter:ch0,1:idx0', 0);
+      shiftDisabledFiltersAfterPipelineChange(0, 0);
+      expect(getDisabledFiltersForStep('Filter:ch0,1:idx0')).toHaveLength(1);
     });
   });
 });

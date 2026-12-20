@@ -6,7 +6,7 @@
 import type { EqBand } from '../dsp/filterResponse';
 import type { CamillaDSPConfig, Filter } from './camillaDSP';
 import { normalizePipelineStep, isGainCapable, type PipelineStepNormalized } from './camillaTypes';
-import { isFilterDisabled, getStepKey, getDisabledFiltersForStep } from './disabledFiltersOverlay';
+import { isFilterDisabled, getStepKey, getDisabledFiltersForStep, shiftDisabledFiltersAfterPipelineChange } from './disabledFiltersOverlay';
 
 export interface ExtractedEqData {
   bands: EqBand[];
@@ -254,6 +254,9 @@ export function applyEqBandsToConfig(
     );
     
     if (!hasPreampStep) {
+      // The mixer goes in front of every Filter step; keep the disabled-filter
+      // overlay (keyed by pipeline index) attached to the steps it moved.
+      shiftDisabledFiltersAfterPipelineChange(0, 1);
       updatedConfig.pipeline = [
         { type: 'Mixer', name: 'preamp' },
         ...(updatedConfig.pipeline || []),

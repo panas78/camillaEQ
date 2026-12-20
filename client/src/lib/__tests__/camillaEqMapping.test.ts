@@ -1,5 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { extractEqBandsFromConfig, applyEqBandsToConfig } from '../camillaEqMapping';
+import { disableFilterEverywhere } from '../filterEnablement';
+import { clearDisabledFilters } from '../disabledFiltersOverlay';
 import type { CamillaDSPConfig } from '../camillaDSP';
 
 describe('camillaEqMapping', () => {
@@ -388,6 +390,30 @@ describe('camillaEqMapping', () => {
 
       expect(updated.mixers?.preamp?.mapping[0].sources[0].gain).toBe(10.0);
       expect((updated.filters.Filter01.parameters as any).gain).toBe(5.0);
+    });
+
+    it('keeps muted filters muted when the preamp mixer is inserted', () => {
+      clearDisabledFilters();
+      const configWithoutPreamp: CamillaDSPConfig = {
+        ...mockConfig,
+        mixers: {},
+        filters: {
+          EQ1: { type: 'Biquad', parameters: { type: 'Peaking', freq: 1000, q: 1.0, gain: 6.0 } },
+        },
+        pipeline: [{ type: 'Filter', channels: [0, 1], names: ['EQ1'] }],
+      };
+
+      const muted = disableFilterEverywhere(configWithoutPreamp, 'EQ1');
+      const extracted = extractEqBandsFromConfig(muted);
+      expect(extracted.bands[0].enabled).toBe(false);
+
+      // A non-zero preamp puts a Mixer in front of the Filter step
+      extracted.preampGain = -6.0;
+      const updated = applyEqBandsToConfig(muted, extracted);
+
+      expect(updated.pipeline[0]).toEqual({ type: 'Mixer', name: 'preamp' });
+      expect(extractEqBandsFromConfig(updated).bands[0].enabled).toBe(false);
+      clearDisabledFilters();
     });
   });
 });

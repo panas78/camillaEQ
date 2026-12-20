@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import { get } from 'svelte/store';
 import {
   bands,
+  preampGain,
   selectedBandIndex,
   setBandFreq,
   setBandGain,
@@ -138,6 +139,28 @@ describe('eqStore', () => {
       const updatedBand = get(bands)[0];
       
       expect(updatedBand).not.toBe(originalBand);
+    });
+  });
+
+  describe('auto preamp', () => {
+    it('lowers the preamp when a band boosts', () => {
+      setBandGain(0, 6);
+      expect(get(preampGain)).toBeLessThan(-5.5);
+    });
+
+    it('returns the preamp to 0 when boosts are removed', () => {
+      setBandGain(0, 6);
+      expect(get(preampGain)).toBeLessThan(0);
+      setBandGain(0, -6);
+      expect(get(preampGain)).toBe(0);
+    });
+
+    it('recalculates when the band frequency moves onto another band', () => {
+      setBandGain(0, 6);
+      const isolated = get(preampGain);
+      setBandGain(1, 6);
+      setBandFreq(1, 1050);
+      expect(get(preampGain)).toBeLessThan(isolated);
     });
   });
 });

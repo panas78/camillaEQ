@@ -319,3 +319,42 @@ export function remapDisabledFiltersAfterFilterStepChannelsChange(oldStepKey: st
   state.disabled = updated;
   saveDisabledFilters(state);
 }
+
+
+/**
+ * Remap disabled filter step indices after a pipeline step is inserted or
+ * removed at `atIndex`.
+ *
+ * Inserting a Mixer at the head of the pipeline (the preamp) shifts every
+ * Filter step's index by one; without this the stored stepKeys no longer match
+ * and previously muted filters silently come back enabled.
+ */
+export function shiftDisabledFiltersAfterPipelineChange(atIndex: number, delta: number): void {
+  if (delta === 0) return;
+
+  const state = loadDisabledFilters();
+  const updated: Record<string, DisabledFilterLocation[]> = {};
+
+  for (const [filterName, locations] of Object.entries(state.disabled)) {
+    updated[filterName] = locations.map((location) => {
+      const match = location.stepKey.match(/^Filter:ch(.+):idx(\d+)$/);
+      if (!match) {
+        return location;
+      }
+
+      const channels = match[1];
+      const oldStepIndex = parseInt(match[2], 10);
+      if (oldStepIndex < atIndex) {
+        return location;
+      }
+
+      return {
+        ...location,
+        stepKey: `Filter:ch${channels}:idx${oldStepIndex + delta}`,
+      };
+    });
+  }
+
+  state.disabled = updated;
+  saveDisabledFilters(state);
+}

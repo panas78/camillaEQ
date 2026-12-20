@@ -18,6 +18,7 @@ import { getDspInstance, updateConfig as updateDspConfig } from './dspStore';
 import { putLatestState } from '../lib/api';
 import { clampFreqHz, clampGainDb, clampQ } from '../lib/eqParamClamp';
 import { disableFilterEverywhere, enableFilterEverywhere } from '../lib/filterEnablement';
+import { computeAutoPreampGain } from '../dsp/autoPreamp';
 
 // Upload debounce time (ms)
 const UPLOAD_DEBOUNCE_MS = 200;
@@ -41,6 +42,15 @@ export const preampGain = writable<number>(0); // Master-band gain (±24 dB)
 // Internal state (not exported as stores)
 let lastConfig: CamillaDSPConfig | null = null;
 let extractedData: ExtractedEqData | null = null;
+
+/**
+ * Set the preamp from the current bands so the summed response stays at or
+ * below 0 dB. Called on every band edit (not on preset load, which carries its
+ * own preamp).
+ */
+function syncAutoPreamp(): void {
+  preampGain.set(computeAutoPreampGain(get(bands)));
+}
 
 // Debounced upload function
 const debouncedUpload = debounceCancelable(async () => {
@@ -210,6 +220,7 @@ export function setBandFreq(index: number, freq: number) {
     updated[index] = { ...updated[index], freq: clampFreqHz(freq) };
     return updated;
   });
+  syncAutoPreamp();
   debouncedUpload.call();
 }
 
@@ -219,6 +230,7 @@ export function setBandGain(index: number, gain: number) {
     updated[index] = { ...updated[index], gain: clampGainDb(gain) };
     return updated;
   });
+  syncAutoPreamp();
   debouncedUpload.call();
 }
 
@@ -228,6 +240,7 @@ export function setBandQ(index: number, q: number) {
     updated[index] = { ...updated[index], q: clampQ(q) };
     return updated;
   });
+  syncAutoPreamp();
   debouncedUpload.call();
 }
 
@@ -247,6 +260,7 @@ export function setBandType(index: number, type: EqBand['type']) {
     
     return updated;
   });
+  syncAutoPreamp();
   debouncedUpload.call();
 }
 
@@ -300,6 +314,7 @@ export async function toggleBandEnabled(index: number): Promise<void> {
     bandOrderNumbers.set(extracted.orderNumbers);
 
     // Trigger upload
+    syncAutoPreamp();
     debouncedUpload.call();
   } catch (error) {
     console.error('Error toggling band enabled state:', error);
@@ -373,6 +388,7 @@ export function addBand(freq?: number): number | null {
     filterNames.set(extracted.filterNames);
     bandOrderNumbers.set(extracted.orderNumbers);
 
+    syncAutoPreamp();
     debouncedUpload.call();
 
     const index = extracted.filterNames.indexOf(filterName);
@@ -444,6 +460,7 @@ export function removeBand(index: number): boolean {
       selectedBandIndex.set(null);
     }
 
+    syncAutoPreamp();
     debouncedUpload.call();
     return true;
   } catch (error) {
@@ -532,6 +549,7 @@ export function addBandToStep(stepIndex: number, biquadType = 'Peaking'): boolea
     bands.set(extracted.bands);
     filterNames.set(extracted.filterNames);
     bandOrderNumbers.set(extracted.orderNumbers);
+    syncAutoPreamp();
     debouncedUpload.call();
     return true;
   } catch (error) {
