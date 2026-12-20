@@ -7,6 +7,9 @@
   } from '../../../state/eqUiOverlayStore';
   
   export let preampGain: number;
+
+  /** e.g. "-6.0 dB" (or "+3.0 dB") for the readout under the fader. */
+  $: readout = `${preampGain > 0 ? '+' : ''}${preampGain.toFixed(1)} dB`;
   
   function handleFaderPointerDown(event: PointerEvent) {
     event.preventDefault();
@@ -52,15 +55,14 @@
   }
 </script>
 
-<div class="band-column master-band band" style="--band-color: var(--band-10);" data-enabled={true}>
+<div
+  class="band-column master-band band"
+  style="--band-color: var(--band-10);"
+  data-enabled={true}
+  title="Preamp — recalculated from the EQ response so the summed peak stays at 0 dB"
+>
   <div class="band-top">
-    <div class="filter-type-icon" style="visibility: hidden;">
-      <!-- Empty spacer -->
-    </div>
-
-    <div class="order-icon" style="visibility: hidden;">
-      <!-- Empty spacer -->
-    </div>
+    <div class="master-title">PREAMP</div>
   </div>
 
   <div class="band-middle">
@@ -90,12 +92,8 @@
   </div>
 
   <div class="band-bottom">
-    <button class="mute-btn" title="Master Mute">
-      <span class="mute-indicator"></span>
-    </button>
-
-    <div class="knob-label">FREQ</div>
-    <div class="knob-label">BW</div>
+    <div class="preamp-readout" aria-live="polite">{readout}</div>
+    <div class="knob-label">GAIN</div>
   </div>
 </div>
 
@@ -139,7 +137,32 @@
   }
 
   .master-band {
-    opacity: 0.6;
+    opacity: 1;
+  }
+
+  .master-title {
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    height: 59px;
+    font-size: 0.5625rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: var(--ui-text-dim);
+    white-space: nowrap;
+  }
+
+  .preamp-readout {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 44px;
+    height: 24px;
+    font-size: 0.6875rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--band-ink);
+    white-space: nowrap;
   }
 
   .filter-type-icon {
