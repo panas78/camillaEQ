@@ -208,13 +208,14 @@ export function registerMeasurementsRoutes(app: FastifyInstance): void {
           device: { type: 'string' },
           name: { type: 'string', minLength: 1 },
           averages: { type: 'integer', minimum: 1, maximum: 5 },
+          delaySec: { type: 'integer', minimum: 0, maximum: 60 },
           micSerial: { type: 'string' },
         },
         additionalProperties: false,
       },
     },
   }, async (request, reply) => {
-    const body = request.body as { device: string; name: string; averages?: number; micSerial?: string };
+    const body = request.body as { device: string; name: string; averages?: number; delaySec?: number; micSerial?: string };
 
     // Never pass an arbitrary string to arecord: the device must be one of the
     // currently present inputs.
@@ -230,7 +231,11 @@ export function registerMeasurementsRoutes(app: FastifyInstance): void {
     // Run in the background; the UI polls /capture/:id
     (async () => {
       try {
-        const opts: CaptureOptions = { device: body.device, averages: body.averages ?? 1 };
+        const opts: CaptureOptions = {
+          device: body.device,
+          averages: body.averages ?? 1,
+          delaySec: body.delaySec ?? 5,
+        };
         const result = await capture(opts);
 
         let points = result.points;

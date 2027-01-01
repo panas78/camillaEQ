@@ -29,6 +29,8 @@ export interface MicInput {
 
 export interface CaptureOptions {
   device: string;
+  /** Seconds to wait before anything starts, so you can walk back to the seat. */
+  delaySec?: number;
   leadInSec?: number;
   tailSec?: number;
   averages?: number;
@@ -216,6 +218,13 @@ export async function captureOnce(opts: CaptureOptions): Promise<CaptureResult> 
 /** Capture and average `averages` runs (power-averaged, like MMM). */
 export async function capture(opts: CaptureOptions): Promise<CaptureResult> {
   const averages = Math.max(1, Math.min(5, Math.round(opts.averages ?? 1)));
+
+  // Get-out-of-the-way delay: applies once, before the first sweep.
+  const delaySec = Math.max(0, Math.min(60, opts.delaySec ?? 0));
+  if (delaySec > 0) {
+    await new Promise((r) => setTimeout(r, delaySec * 1000));
+  }
+
   if (averages === 1) return captureOnce(opts);
 
   const curves = [];

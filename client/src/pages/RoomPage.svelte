@@ -52,6 +52,7 @@
   let captureDevice = '';
   let captureName = '';
   let captureAverages = 1;
+  let captureDelay = 5;
   let captureMicSerial = '';
   let capturing = false;
   let captureStep = '';
@@ -95,6 +96,7 @@
         device: captureDevice,
         name,
         averages: Number(captureAverages) || 1,
+        delaySec: Number(captureDelay) || 0,
         ...(captureMicSerial ? { micSerial: captureMicSerial } : {}),
       });
       // Poll the job
@@ -481,6 +483,13 @@
           <input class="text" placeholder="Measurement name (optional)" bind:value={captureName} />
         </div>
         <div class="row capture-row">
+          <label class="num inline"><span>Start delay</span>
+            <select bind:value={captureDelay}>
+              <option value={5}>5 s</option>
+              <option value={10}>10 s</option>
+              <option value={20}>20 s</option>
+            </select>
+          </label>
           <label class="num inline"><span>Repeats</span>
             <input type="number" min="1" max="5" step="1" bind:value={captureAverages} />
           </label>
@@ -498,8 +507,9 @@
             {capturing ? (captureStep || 'Measuring…') : 'Play sweep & measure'}
           </button>
         </div>
-        <p class="hint">Plays a 5.5 s sweep through the Pi's audio chain (so the loaded EQ is included) and records
-          the microphone. {captureAverages > 1 ? `Repeats are power-averaged (${captureAverages}×).` : ''}</p>
+        <p class="hint">Waits {captureDelay} s (time to get back to the seat), then plays a 5.5 s sweep through the
+          Pi's audio chain (so the loaded EQ is included) and records the microphone.
+          {captureAverages > 1 ? `Repeats are power-averaged (${captureAverages}×).` : ''}</p>
       </section>
 
       <section class="card">

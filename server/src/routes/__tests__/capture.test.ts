@@ -104,6 +104,23 @@ exit 0
     expect(inputs[0].device).toBe('hw:CARD=Umik-1,DEV=0');
   });
 
+  it('waits for the start delay before the sweep', async () => {
+    const t0 = Date.now();
+    const start = await app.inject({
+      method: 'POST', url: '/api/measurements/capture',
+      payload: { device: 'hw:CARD=Umik-1,DEV=0', name: 'Delayed', delaySec: 1 },
+    });
+    const { jobId } = JSON.parse(start.body);
+    let job: any;
+    for (let i = 0; i < 80; i++) {
+      job = JSON.parse((await app.inject({ method: 'GET', url: `/api/measurements/capture/${jobId}` })).body);
+      if (job.state !== 'running') break;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    expect(job.state).toBe('done');
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(900);
+  }, 30000);
+
   it('rejects an unknown device', async () => {
     const res = await app.inject({
       method: 'POST', url: '/api/measurements/capture',
@@ -115,7 +132,7 @@ exit 0
   it('captures the sweep and stores a flat (0 dB) measurement', async () => {
     const start = await app.inject({
       method: 'POST', url: '/api/measurements/capture',
-      payload: { device: 'hw:CARD=Umik-1,DEV=0', name: 'Test capture' },
+      payload: { device: 'hw:CARD=Umik-1,DEV=0', name: 'Test capture', delaySec: 0 },
     });
     expect(start.statusCode).toBe(202);
     const { jobId } = JSON.parse(start.body);
@@ -189,7 +206,7 @@ exit 0
   it('reports an error instead of a fake flat measurement', async () => {
     const start = await app.inject({
       method: 'POST', url: '/api/measurements/capture',
-      payload: { device: 'hw:CARD=Umik-1,DEV=0', name: 'Silent' },
+      payload: { device: 'hw:CARD=Umik-1,DEV=0', name: 'Silent', delaySec: 0 },
     });
     const { jobId } = JSON.parse(start.body);
     let job: any;

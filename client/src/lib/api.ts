@@ -529,6 +529,7 @@ export async function startCapture(input: {
   device: string;
   name: string;
   averages?: number;
+  delaySec?: number;
   micSerial?: string;
 }): Promise<{ jobId: string; state: string }> {
   const response = await fetch('/api/measurements/capture', {
