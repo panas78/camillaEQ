@@ -20,7 +20,7 @@ export interface TargetOptions {
   customPoints?: { freq: number; db: number }[];
 }
 
-export type TargetPreset = 'flat' | 'harman' | 'warm' | 'custom';
+export type TargetPreset = 'flat' | 'harman' | 'bk' | 'xcurve' | 'warm' | 'custom';
 
 /**
  * Evaluate the target curve at frequency `f` (Hz).
@@ -66,9 +66,23 @@ export const TARGET_PRESETS: Record<TargetPreset, TargetOptions> = {
   flat: {},
   // Rough in-room "Harman-like" preference: slight bass lift, slight treble tilt
   harman: { tiltDbPerOct: 0.8, bassShelfDb: 4, bassShelfFreq: 100, trebleShelfDb: -1.5, trebleShelfFreq: 8000 },
+  // B&K / Toole-style: near-flat mids, gentle bass lift, slight downward tilt
+  bk: { tiltDbPerOct: 0.7, bassShelfDb: 4, bassShelfFreq: 120, trebleShelfDb: -1.0, trebleShelfFreq: 8000 },
+  // Cinema X-curve-ish: more downward tilt and a stronger treble roll-off
+  xcurve: { tiltDbPerOct: 1.3, bassShelfDb: 2, bassShelfFreq: 120, trebleShelfDb: -3.0, trebleShelfFreq: 4000 },
   // Gentle downward tilt for a softer room sound
   warm: { tiltDbPerOct: 1.0, bassShelfDb: 3, bassShelfFreq: 120, trebleShelfDb: -3, trebleShelfFreq: 6000 },
   custom: {},
+};
+
+/** Human-readable labels for the built-in targets. */
+export const TARGET_PRESET_LABELS: Record<TargetPreset, string> = {
+  flat: 'Flat',
+  harman: 'Harman-ish (slight bass lift, treble tilt)',
+  bk: 'B&K / Toole (bass lift, gentle tilt)',
+  xcurve: 'Cinema X-curve (stronger tilt)',
+  warm: 'Warm (downward tilt)',
+  custom: 'Custom',
 };
 
 function interpPoints(points: { freq: number; db: number }[], f: number): number {

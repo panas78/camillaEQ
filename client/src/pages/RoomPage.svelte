@@ -13,6 +13,13 @@
     type MeasurementMeta, type MeasurementCurve, type MicCalSummary,
     type RoomBand, type FitResponse, type FitPreviewPoint,
   } from '../lib/api';
+  import {
+    TARGET_PRESETS, TARGET_PRESET_LABELS, targetDb, targetPoints, parseTargetText, serializeTargetText,
+    type TargetOptions, type TargetPresetId,
+  } from '../dsp/roomTarget';
+  import {
+    listRoomTargets, saveRoomTarget, deleteRoomTarget, type SavedRoomTarget,
+  } from '../lib/api';
 
   // ----- state -----
   let measurements: MeasurementMeta[] = [];
@@ -20,7 +27,13 @@
   let selectedId: string | null = null;
   let curve: MeasurementCurve | null = null;
   let fit: FitResponse | null = null;
-  let targetPreset: 'flat' | 'harman' | 'warm' = 'flat';
+  let targetPreset: TargetPresetId | string = 'flat';
+  let customTarget: TargetOptions = { tiltDbPerOct: 0.8, bassShelfDb: 3, bassShelfFreq: 100, trebleShelfDb: -1.5, trebleShelfFreq: 8000 };
+  let savedTargets: SavedRoomTarget[] = [];
+  let targetName = '';
+  let targetNotice: string | null = null;
+  let targetError: string | null = null;
+  let targetFileInput: HTMLInputElement;
   let loading = false;
   let fitting = false;
   let applying = false;
@@ -46,6 +59,7 @@
     try {
       measurements = await listMeasurements();
       mics = await listMics();
+      savedTargets = await listRoomTargets();
     } catch (err) {
       error = err instanceof Error ? err.message : 'Failed to load data';
     }
@@ -132,7 +146,7 @@
     try {
       fit = await fitRoom({
         measurementId: curve.id,
-        target: { preset: targetPreset },
+        target: currentTargetPayload(),
       });
       notice = `Fitted ${fit.bands.length} band${fit.bands.length === 1 ? '' : 's'} ` +
         `(residual RMS ${fit.rmsResidualDb.toFixed(2)} dB, max ${fit.maxResidualDb.toFixed(2)} dB).`;
@@ -173,7 +187,7 @@
       if (preamp !== 0) filterArray.push({ Preamp: { gain: preamp } });
       filterArray.push({ Volume: { type: 'Volume', parameters: {} } });
 
-      const presetName = `Room correction (${targetPreset})`;
+      const presetName = `Room correction (${targetLabel()})`;
       const presetId = 'room-correction';
       await putConfig(presetId, { configName: presetName, filterArray } as PipelineConfig as any);
 
@@ -199,6 +213,95 @@
     }
   }
 
+  // ----- target helpers -----
+  function currentTargetOptions(): TargetOptions {
+    if (targetPreset === 'custom') return customTarget;
+    if (String(targetPreset).startsWith('saved:')) {
+      const id = String(targetPreset).slice(6);
+      const saved = savedTargets.find((t) => t.id === id);
+      return (saved?.options as TargetOptions) || {};
+    }
+    return TARGET_PRESETS[targetPreset as TargetPresetId] || {};
+  }
+
+  function currentTargetPayload(): Record<string, unknown> {
+    if (targetPreset === 'custom' || String(targetPreset).startsWith('saved:')) {
+      return currentTargetOptions() as Record<string, unknown>;
+    }
+    return { preset: targetPreset };
+  }
+
+  function targetLabel(): string {
+    if (targetPreset === 'custom') return 'custom';
+    if (String(targetPreset).startsWith('saved:')) {
+      const id = String(targetPreset).slice(6);
+      return savedTargets.find((t) => t.id === id)?.name || 'saved';
+    }
+    return String(targetPreset);
+  }
+
+  async function onSaveTarget() {
+    targetNotice = null;
+    targetError = null;
+    if (!targetName.trim()) {
+      targetError = 'Give the target a name first.';
+      return;
+    }
+    try {
+      const saved = await saveRoomTarget({ name: targetName.trim(), options: currentTargetOptions() as Record<string, unknown> });
+      savedTargets = await listRoomTargets();
+      targetPreset = `saved:${saved.id}`;
+      targetNotice = `Saved target "${saved.name}".`;
+      targetName = '';
+    } catch (err) {
+      targetError = err instanceof Error ? err.message : 'Save failed';
+    }
+  }
+
+  async function removeSavedTarget(id: string, name: string) {
+    try {
+      await deleteRoomTarget(id);
+      if (targetPreset === `saved:${id}`) targetPreset = 'flat';
+      savedTargets = await listRoomTargets();
+      targetNotice = `Deleted "${name}".`;
+    } catch (err) {
+      targetError = err instanceof Error ? err.message : 'Delete failed';
+    }
+  }
+
+  async function onTargetFileChosen(event: Event) {
+    const input = event.target as HTMLInputElement;
+    const file = input.files?.[0];
+    targetNotice = null;
+    targetError = null;
+    if (!file) return;
+    try {
+      const text = await file.text();
+      // Validate client-side first for a clear error message
+      parseTargetText(text);
+      const name = file.name.replace(/\.[^.]+$/, '') || 'Imported target';
+      const saved = await saveRoomTarget({ name, text });
+      savedTargets = await listRoomTargets();
+      targetPreset = `saved:${saved.id}`;
+      targetNotice = `Imported "${saved.name}".`;
+    } catch (err) {
+      targetError = err instanceof Error ? err.message : 'Import failed';
+    } finally {
+      if (targetFileInput) targetFileInput.value = '';
+    }
+  }
+
+  function exportTarget() {
+    const text = serializeTargetText(currentTargetOptions());
+    const blob = new Blob([text], { type: 'text/plain' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `camillaeq-target-${targetLabel().toLowerCase().replace(/[^a-z0-9]+/g, '-')}.txt`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 500);
+  }
+
   // ----- chart geometry -----
   const x = (f: number) => {
     const t = (Math.log10(f) - Math.log10(F_MIN)) / (Math.log10(F_MAX) - Math.log10(F_MIN));
@@ -219,6 +322,7 @@
   }
 
   $: measuredPoints = curve ? curve.points.map((p) => ({ freq: p.freq, db: p.db })) : [];
+  $: targetPath = curvePath(targetPoints(currentTargetOptions()));
   $: gridFreqs = [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000];
   $: gridDbs = [-24, -18, -12, -6, 0, 6, 12, 18, 24];
 
@@ -304,11 +408,63 @@
         <label class="field">
           <span>Target curve</span>
           <select bind:value={targetPreset}>
-            <option value="flat">Flat</option>
-            <option value="harman">Harman-ish (slight bass lift, treble tilt)</option>
-            <option value="warm">Warm (downward tilt)</option>
+            {#each Object.entries(TARGET_PRESET_LABELS) as [id, label] (id)}
+              <option value={id}>{label}</option>
+            {/each}
+            {#if savedTargets.length > 0}
+              <optgroup label="Saved">
+                {#each savedTargets as t (t.id)}
+                  <option value={`saved:${t.id}`}>{t.name}</option>
+                {/each}
+              </optgroup>
+            {/if}
           </select>
         </label>
+
+        {#if targetPreset === 'custom'}
+          <div class="custom-target">
+            <label class="num"><span>Tilt dB/oct</span>
+              <input type="number" step="0.1" min="-3" max="3" bind:value={customTarget.tiltDbPerOct} />
+            </label>
+            <label class="num"><span>Bass shelf dB</span>
+              <input type="number" step="0.5" min="-12" max="12" bind:value={customTarget.bassShelfDb} />
+            </label>
+            <label class="num"><span>Shelf freq Hz</span>
+              <input type="number" step="10" min="20" max="1000" bind:value={customTarget.bassShelfFreq} />
+            </label>
+            <label class="num"><span>Treble shelf dB</span>
+              <input type="number" step="0.5" min="-12" max="12" bind:value={customTarget.trebleShelfDb} />
+            </label>
+            <label class="num"><span>Shelf freq Hz</span>
+              <input type="number" step="500" min="1000" max="20000" bind:value={customTarget.trebleShelfFreq} />
+            </label>
+          </div>
+        {/if}
+
+        <div class="row target-actions">
+          <input class="text" placeholder="Target name" bind:value={targetName} />
+          <button class="btn" on:click={onSaveTarget}>Save target</button>
+        </div>
+        <div class="row target-actions">
+          <input bind:this={targetFileInput} class="file" type="file" accept=".txt,text/plain" on:change={onTargetFileChosen} />
+          <button class="btn" on:click={exportTarget}>Export .txt</button>
+        </div>
+        {#if targetError}<div class="banner err small">{targetError}</div>{/if}
+        {#if targetNotice}<div class="banner ok small">{targetNotice}</div>{/if}
+
+        {#if savedTargets.length > 0}
+          <ul class="list">
+            {#each savedTargets as t (t.id)}
+              <li class:active={targetPreset === `saved:${t.id}`}>
+                <button class="link" on:click={() => (targetPreset = `saved:${t.id}`)} title={t.name}>
+                  <span class="name">{t.name}</span>
+                </button>
+                <button class="icon danger" on:click={() => removeSavedTarget(t.id, t.name)}
+                        title="Delete target" aria-label="Delete target">✕</button>
+              </li>
+            {/each}
+          </ul>
+        {/if}
         <div class="row">
           <button class="btn primary" on:click={runFit} disabled={!curve || fitting}>
             {fitting ? 'Fitting…' : 'Fit correction'}
@@ -364,20 +520,22 @@
           {/if}
         {/each}
 
-        {#if fit}
-          <path d={previewPath(fit.preview, 'targetDb')} class="line target" />
-          <path d={previewPath(fit.preview, 'measuredDb')} class="line measured" />
-          <path d={previewPath(fit.preview, 'predictedDb')} class="line predicted" />
-        {:else if curve}
+        {#if curve}
+          <path d={targetPath} class="line target" />
           <path d={curvePath(measuredPoints)} class="line measured" />
+        {/if}
+        {#if fit}
+          <path d={previewPath(fit.preview, 'predictedDb')} class="line predicted" />
         {/if}
       </svg>
       <div class="legend">
         {#if curve}
           <span class="key"><i class="sw measured"></i>Measured</span>
         {/if}
-        {#if fit}
+        {#if curve}
           <span class="key"><i class="sw target"></i>Target</span>
+        {/if}
+        {#if fit}
           <span class="key"><i class="sw predicted"></i>Predicted after fit</span>
         {/if}
       </div>
@@ -466,6 +624,32 @@
     font-weight: 600;
   }
   .btn:disabled { opacity: 0.5; cursor: default; }
+  .custom-target {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px 8px;
+    margin-bottom: 8px;
+  }
+  .num {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 10px;
+    color: var(--ui-text-muted);
+  }
+  .num input, .text {
+    background: var(--ui-bg);
+    color: var(--ui-text);
+    border: 1px solid var(--ui-border);
+    border-radius: 5px;
+    padding: 4px 6px;
+    font: inherit;
+    font-size: 12px;
+    width: 100%;
+    box-sizing: border-box;
+  }
+  .target-actions { margin-top: 6px; }
+  .target-actions .text { flex: 1; min-width: 100px; }
   .file {
     margin: 6px 0 0;
     font-size: 11px;

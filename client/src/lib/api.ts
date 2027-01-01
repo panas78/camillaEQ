@@ -448,3 +448,43 @@ export async function deleteMic(serial: string): Promise<void> {
   const response = await fetch(`/api/mics/${encodeURIComponent(serial)}`, { method: 'DELETE' });
   if (!response.ok) throw new ApiError(response.status, `Failed to delete calibration (${response.status})`);
 }
+
+// ---------------------------------------------------------------------------
+// Saved room targets (custom curves)
+// ---------------------------------------------------------------------------
+
+export interface SavedRoomTarget {
+  id: string;
+  name: string;
+  options: Record<string, unknown>;
+  createdAt: string;
+}
+
+export async function listRoomTargets(): Promise<SavedRoomTarget[]> {
+  const response = await fetch('/api/room-targets');
+  if (!response.ok) throw new ApiError(response.status, `Failed to list targets (${response.status})`);
+  return await response.json();
+}
+
+export async function saveRoomTarget(input: {
+  id?: string;
+  name: string;
+  options?: Record<string, unknown>;
+  text?: string;
+}): Promise<SavedRoomTarget> {
+  const response = await fetch('/api/room-targets', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+  const body = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new ApiError(response.status, errorMessage(body, `Save failed (${response.status})`));
+  }
+  return body as SavedRoomTarget;
+}
+
+export async function deleteRoomTarget(id: string): Promise<void> {
+  const response = await fetch(`/api/room-targets/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  if (!response.ok) throw new ApiError(response.status, `Delete failed (${response.status})`);
+}
