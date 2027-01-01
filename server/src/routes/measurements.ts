@@ -6,6 +6,9 @@ import { sumResponseDb, type RoomBand } from '../dsp/response.js';
 import { logGrid, type MeasurementV1, type MeasurementPoint } from '../dsp/measurementSchema.js';
 import { averageMmM, AverageError } from '../dsp/averageMmm.js';
 import { AppError, ErrorCode } from '../types/errors.js';
+import { listInputs, capture, type CaptureOptions } from '../services/roomMeasure.js';
+import { applyMicCalibration } from '../dsp/magnitude.js';
+import { parseMicCal } from '../dsp/calFile.js';
 
 const DEMO_ID = 'demo-room';
 
@@ -61,8 +64,19 @@ function isValidPoints(v: unknown): v is MeasurementPoint[] {
   );
 }
 
+interface CaptureJob {
+  id: string;
+  state: 'running' | 'done' | 'error';
+  name: string;
+  startedAt: string;
+  measurementId?: string;
+  points?: number;
+  error?: string;
+}
+
 export function registerMeasurementsRoutes(app: FastifyInstance): void {
   const lib = new MeasurementsLibrary();
+  const jobs = new Map<string, CaptureJob>();
 
   // Allow posting a calibration file as text/plain (as well as JSON {text})
   if (!app.hasContentTypeParser('text/plain')) {
@@ -179,6 +193,90 @@ export function registerMeasurementsRoutes(app: FastifyInstance): void {
     };
     const savedId = await lib.saveMeasurement(measurement);
     return reply.status(201).send({ id: savedId, name: measurement.name, points: body.points.length });
+  });
+
+  // Capture-capable ALSA inputs (for the measure card)
+  app.get('/api/measurements/inputs', async () => listInputs());
+
+  // Start a real measurement: play the sweep + record the mic, asynchronously
+  app.post('/api/measurements/capture', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['device', 'name'],
+        properties: {
+          device: { type: 'string' },
+          name: { type: 'string', minLength: 1 },
+          averages: { type: 'integer', minimum: 1, maximum: 5 },
+          micSerial: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+    },
+  }, async (request, reply) => {
+    const body = request.body as { device: string; name: string; averages?: number; micSerial?: string };
+
+    // Never pass an arbitrary string to arecord: the device must be one of the
+    // currently present inputs.
+    const inputs = await listInputs();
+    if (!inputs.some((i) => i.device === body.device)) {
+      throw new AppError(`unknown capture device: ${body.device}`, ErrorCode.ERR_BAD_REQUEST, 400);
+    }
+
+    const id = `cap-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const job: CaptureJob = { id, state: 'running', name: body.name.trim(), startedAt: new Date().toISOString() };
+    jobs.set(id, job);
+
+    // Run in the background; the UI polls /capture/:id
+    (async () => {
+      try {
+        const opts: CaptureOptions = { device: body.device, averages: body.averages ?? 1 };
+        const result = await capture(opts);
+
+        let points = result.points;
+        let calibrationFile: string | undefined;
+        if (body.micSerial) {
+          const mic = await lib.getMic(body.micSerial);
+          const cal = parseMicCal(mic.text);
+          const corrected = applyMicCalibration(
+            { freq: points.map((p) => p.freq), db: points.map((p) => p.db) },
+            { points: cal.points }
+          );
+          points = corrected.freq.map((f, i) => ({ freq: f, db: Math.round(corrected.db[i] * 100) / 100 }));
+          calibrationFile = `mic ${mic.serial}`;
+        }
+
+        const now = new Date();
+        const measurement: MeasurementV1 = {
+          schemaVersion: 1,
+          id: `room-${now.toISOString().replace(/[:.]/g, '-')}`,
+          name: job.name,
+          createdAt: now.toISOString(),
+          channel: 'mono',
+          sweep: result.sweep,
+          mic: { device: body.device, ...(calibrationFile ? { calibrationFile } : {}) },
+          levels: result.levels,
+          points,
+          sampleRate: result.sampleRate,
+        };
+        const savedId = await lib.saveMeasurement(measurement);
+        job.state = 'done';
+        job.measurementId = savedId;
+        job.points = points.length;
+      } catch (err) {
+        job.state = 'error';
+        job.error = err instanceof Error ? err.message : String(err);
+      }
+    })();
+
+    return reply.status(202).send({ jobId: id, state: job.state });
+  });
+
+  app.get('/api/measurements/capture/:jobId', async (request) => {
+    const { jobId } = request.params as { jobId: string };
+    const job = jobs.get(jobId);
+    if (!job) throw new AppError(`capture job not found: ${jobId}`, ErrorCode.ERR_NOT_FOUND, 404);
+    return job;
   });
 
   // Multi-point averaging (MMM): power-average several measurements into one

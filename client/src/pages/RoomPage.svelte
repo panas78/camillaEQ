@@ -9,6 +9,7 @@
   import { computeAutoPreampGain } from '../dsp/autoPreamp';
   import {
     listMeasurements, getMeasurement, getDemoMeasurement, deleteMeasurement, fitRoom, averageMeasurements,
+    listInputs, startCapture, getCaptureJob, type MicInput,
     listMics, uploadMicCal, deleteMic, putConfig, getConfig,
     type MeasurementMeta, type MeasurementCurve, type MicCalSummary,
     type RoomBand, type FitResponse, type FitPreviewPoint,
@@ -47,6 +48,13 @@
   let checkedIds: string[] = [];
   let mmmName = '';
   let averaging = false;
+  let inputs: MicInput[] = [];
+  let captureDevice = '';
+  let captureName = '';
+  let captureAverages = 1;
+  let captureMicSerial = '';
+  let capturing = false;
+  let captureStep = '';
 
   const F_MIN = 20;
   const F_MAX = 20000;
@@ -57,8 +65,66 @@
 
   onMount(() => {
     refreshLists();
+    loadInputs();
     loadDemo();
   });
+
+  async function loadInputs() {
+    try {
+      inputs = await listInputs();
+      if (inputs.length > 0 && !inputs.some((i) => i.device === captureDevice)) {
+        captureDevice = inputs[0].device;
+      }
+    } catch {
+      inputs = [];
+    }
+  }
+
+  async function runCapture() {
+    error = null;
+    notice = null;
+    if (!captureDevice) {
+      error = 'No capture device selected — plug in the measurement microphone and refresh.';
+      return;
+    }
+    capturing = true;
+    captureStep = 'playing sweep…';
+    try {
+      const name = captureName.trim() || `Room measurement ${new Date().toLocaleString()}`;
+      const { jobId } = await startCapture({
+        device: captureDevice,
+        name,
+        averages: Number(captureAverages) || 1,
+        ...(captureMicSerial ? { micSerial: captureMicSerial } : {}),
+      });
+      // Poll the job
+      const started = Date.now();
+      for (;;) {
+        await new Promise((r) => setTimeout(r, 700));
+        const job = await getCaptureJob(jobId);
+        if (job.state === 'done') {
+          captureStep = '';
+          notice = `Measured "${job.name}" (${job.points} points).`;
+          captureName = '';
+          measurements = await listMeasurements();
+          if (job.measurementId) await selectMeasurement(job.measurementId);
+          break;
+        }
+        if (job.state === 'error') {
+          throw new Error(job.error || 'Capture failed');
+        }
+        if (Date.now() - started > 120000) {
+          throw new Error('Capture timed out');
+        }
+        captureStep = `measuring… ${((Date.now() - started) / 1000).toFixed(0)} s`;
+      }
+    } catch (err) {
+      error = err instanceof Error ? err.message : 'Capture failed';
+    } finally {
+      capturing = false;
+      captureStep = '';
+    }
+  }
 
   async function refreshLists() {
     try {
@@ -391,6 +457,51 @@
   <div class="layout">
     <!-- LEFT: measurement + mic -->
     <aside class="side">
+      <section class="card">
+        <h2>Measure</h2>
+        {#if inputs.length === 0}
+          <p class="hint">No capture device found. Plug in the measurement microphone (the Pi sees it as a USB
+            audio card) and refresh.</p>
+        {:else}
+          <label class="field">
+            <span>Input device</span>
+            <select bind:value={captureDevice}>
+              {#each inputs as i (i.device)}
+                <option value={i.device}>{i.name} ({i.device})</option>
+              {/each}
+            </select>
+          </label>
+        {/if}
+        <div class="row">
+          <button class="btn" on:click={loadInputs}>Refresh devices</button>
+          <span class="hint">{inputs.length ? `${inputs.length} input${inputs.length === 1 ? '' : 's'}` : ''}</span>
+        </div>
+
+        <div class="row capture-row">
+          <input class="text" placeholder="Measurement name (optional)" bind:value={captureName} />
+        </div>
+        <div class="row capture-row">
+          <label class="num inline"><span>Repeats</span>
+            <input type="number" min="1" max="5" step="1" bind:value={captureAverages} />
+          </label>
+          <label class="num inline grow"><span>Mic calibration</span>
+            <select bind:value={captureMicSerial}>
+              <option value="">None</option>
+              {#each mics as mic (mic.serial)}
+                <option value={mic.serial}>{mic.serial}</option>
+              {/each}
+            </select>
+          </label>
+        </div>
+        <div class="row">
+          <button class="btn primary" on:click={runCapture} disabled={capturing || inputs.length === 0}>
+            {capturing ? (captureStep || 'Measuring…') : 'Play sweep & measure'}
+          </button>
+        </div>
+        <p class="hint">Plays a 5.5 s sweep through the Pi's audio chain (so the loaded EQ is included) and records
+          the microphone. {captureAverages > 1 ? `Repeats are power-averaged (${captureAverages}×).` : ''}</p>
+      </section>
+
       <section class="card">
         <h2>Measurement</h2>
         <div class="row">
@@ -725,6 +836,11 @@
   }
   .target-actions { margin-top: 6px; }
   .mmm-row { margin-top: 8px; }
+  .capture-row { margin-top: 6px; }
+  .num.inline { flex-direction: row; align-items: center; gap: 6px; }
+  .num.inline input, .num.inline select { width: auto; }
+  .num.grow { flex: 1; }
+  .num.grow select { flex: 1; }
   .mmm-row .text { flex: 1; min-width: 90px; }
   .check { accent-color: var(--teal); flex: none; cursor: pointer; }
   .target-actions .text { flex: 1; min-width: 100px; }

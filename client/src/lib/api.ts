@@ -501,3 +501,50 @@ export async function averageMeasurements(ids: string[], name: string): Promise<
   }
   return body as { id: string; name: string; points: number };
 }
+
+export interface MicInput {
+  device: string;
+  card: string;
+  name: string;
+  likelyMic: boolean;
+}
+
+export interface CaptureJob {
+  id: string;
+  state: 'running' | 'done' | 'error';
+  name: string;
+  startedAt: string;
+  measurementId?: string;
+  points?: number;
+  error?: string;
+}
+
+export async function listInputs(): Promise<MicInput[]> {
+  const response = await fetch('/api/measurements/inputs');
+  if (!response.ok) throw new ApiError(response.status, `Failed to list inputs (${response.status})`);
+  return await response.json();
+}
+
+export async function startCapture(input: {
+  device: string;
+  name: string;
+  averages?: number;
+  micSerial?: string;
+}): Promise<{ jobId: string; state: string }> {
+  const response = await fetch('/api/measurements/capture', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+  const body = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new ApiError(response.status, errorMessage(body, `Capture failed (${response.status})`));
+  }
+  return body as { jobId: string; state: string };
+}
+
+export async function getCaptureJob(jobId: string): Promise<CaptureJob> {
+  const response = await fetch(`/api/measurements/capture/${encodeURIComponent(jobId)}`);
+  if (!response.ok) throw new ApiError(response.status, `Capture status failed (${response.status})`);
+  return await response.json();
+}

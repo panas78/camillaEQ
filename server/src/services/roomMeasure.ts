@@ -1,0 +1,239 @@
+/**
+ * Room measurement capture: play the log sweep into panmix (PulseAudio, the
+ * sink Soloist uses) and record the microphone with arecord.
+ *
+ * The sweep goes through the same chain as normal listening — panmix →
+ * pancapture → camillaDSP (loaded EQ) → DAC → room — so a measurement reflects
+ * what the room actually does with the current EQ applied.
+ */
+
+import { spawn } from 'child_process';
+import { promises as fs } from 'fs';
+import { join } from 'path';
+import { getConfigDir } from '../configPaths.js';
+import { generateLogSweep, encodeWav48k24Mono, decodeS24_3LE } from '../dsp/sweep.js';
+import { deconvolve } from '../dsp/deconvolve.js';
+import { irToMagnitude } from '../dsp/magnitude.js';
+import { averageMmM } from '../dsp/averageMmm.js';
+import type { MeasurementPoint } from '../dsp/measurementSchema.js';
+import { AppError, ErrorCode } from '../types/errors.js';
+
+export interface MicInput {
+  /** ALSA device string, e.g. hw:CARD=Umik1,DEV=0 */
+  device: string;
+  card: string;
+  name: string;
+  /** True when it looks like a measurement microphone */
+  likelyMic: boolean;
+}
+
+export interface CaptureOptions {
+  device: string;
+  leadInSec?: number;
+  tailSec?: number;
+  averages?: number;
+  sampleRate?: number;
+}
+
+export interface CaptureResult {
+  points: MeasurementPoint[];
+  levels: { peakDb: number; noiseFloorDb: number };
+  sampleRate: number;
+  sweep: { fStart: number; fEnd: number; durationSec: number; sampleRate: number };
+}
+
+const ARECORD = () => process.env.ARECORD_BIN || 'arecord';
+const PAPLAY = () => process.env.PAPLAY_BIN || 'paplay';
+
+/** Parse `arecord -l` output into capture devices. */
+export function parseArecordList(text: string): MicInput[] {
+  const out: MicInput[] = [];
+  const cardRe = /^card\s+(\d+):\s+([^\[]+)\[([^\]]+)\],\s+device\s+(\d+):\s+(.*)$/;
+  for (const line of text.split(/\r?\n/)) {
+    const m = line.match(cardRe);
+    if (!m) continue;
+    const cardId = m[3].trim().split(/\s+/)[0].replace(/,/g, '');
+    const cardNum = m[1];
+    const device = m[4];
+    const name = `${m[2].trim()} ${m[3].trim()}`.trim();
+    // The gadget and loopback are not microphones
+    if (/UAC2Gadget|Loopback/i.test(name)) continue;
+    out.push({
+      device: `hw:CARD=${cardId},DEV=${device}`,
+      card: cardNum,
+      name,
+      likelyMic: /umik|minidsp|mic|measure/i.test(name),
+    });
+  }
+  return out;
+}
+
+function run(bin: string, args: string[], timeoutMs: number, env?: NodeJS.ProcessEnv): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, args, { env: { ...process.env, ...(env || {}) } });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      reject(new AppError(`command timed out: ${bin} ${args.join(' ')}`, ErrorCode.ERR_SHELL_TIMEOUT, 408));
+    }, timeoutMs);
+    child.stdout?.on('data', (d) => (stdout += String(d)));
+    child.stderr?.on('data', (d) => (stderr += String(d)));
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    });
+  });
+}
+
+/** List capture-capable ALSA devices, with microphone-ish ones flagged. */
+export async function listInputs(): Promise<MicInput[]> {
+  let res;
+  try {
+    res = await run(ARECORD(), ['-l'], 5000);
+  } catch {
+    return [];
+  }
+  const devices = parseArecordList(res.stdout);
+  // Put likely microphones first so the default choice is the measurement mic
+  return devices.sort((a, b) => Number(b.likelyMic) - Number(a.likelyMic));
+}
+
+function rmsDb(samples: Float32Array): number {
+  if (samples.length === 0) return -120;
+  let sum = 0;
+  for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
+  return 10 * Math.log10(Math.max(sum / samples.length, 1e-24));
+}
+
+function peakDb(samples: Float32Array): number {
+  let p = 0;
+  for (let i = 0; i < samples.length; i++) p = Math.max(p, Math.abs(samples[i]));
+  return 20 * Math.log10(Math.max(p, 1e-12));
+}
+
+/**
+ * Record one full measurement: arecord the microphone while paplay-ing the
+ * sweep into the panmix sink, then deconvolve and convert to a magnitude curve.
+ */
+export async function captureOnce(opts: CaptureOptions): Promise<CaptureResult> {
+  const sampleRate = opts.sampleRate ?? 48000;
+  const leadInSec = opts.leadInSec ?? 1.0;
+  const tailSec = opts.tailSec ?? 2.5;
+
+  const sweep = generateLogSweep({ sampleRate, durationSec: 5.5 });
+  const sweepSec = sweep.durationSec;
+  const totalSec = leadInSec + sweepSec + tailSec;
+  const totalSamples = Math.round(totalSec * sampleRate);
+
+  // Temp files must live under the data dir (systemd ProtectSystem=strict)
+  const tmpDir = join(getConfigDir(), 'tmp');
+  await fs.mkdir(tmpDir, { recursive: true });
+  const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const wavPath = join(tmpDir, `sweep-${stamp}.wav`);
+  const rawPath = join(tmpDir, `rec-${stamp}.raw`);
+
+  try {
+    await fs.writeFile(wavPath, encodeWav48k24Mono(sweep.samples, sampleRate));
+
+    const rec = spawn(ARECORD(), [
+      '-D', opts.device,
+      '-c1', `-r${sampleRate}`, '-f', 'S24_3LE',
+      '-t', 'raw',
+      '-d', totalSec.toFixed(1),
+      rawPath,
+    ], { env: process.env });
+
+    let recErr = '';
+    rec.stderr?.on('data', (d) => (recErr += String(d)));
+
+    const recExit = new Promise<number | null>((resolve) => rec.on('close', (code) => resolve(code)));
+    const recError = new Promise<never>((_resolve, reject) => {
+      rec.on('error', (err) => reject(err));
+    });
+
+    // Let the microphone start capturing before the sweep
+    await new Promise((r) => setTimeout(r, leadInSec * 1000));
+
+    const play = await run(PAPLAY(), [wavPath], Math.round((sweepSec + 5) * 1000), {
+      PULSE_SERVER: process.env.PULSE_SERVER || 'unix:/run/pulse/native',
+    });
+    if (play.code !== 0) {
+      rec.kill('SIGTERM');
+      throw new AppError(
+        `sweep playback failed (paplay exit ${play.code}): ${play.stderr.trim().slice(0, 300)}`,
+        ErrorCode.ERR_INTERNAL_SERVER,
+        500
+      );
+    }
+
+    // Wait for the recording window to finish (arecord stops after totalSec)
+    const recCode = await Promise.race([recExit, recError]);
+    if (recCode !== 0) {
+      throw new AppError(
+        `microphone capture failed (arecord exit ${recCode}): ${recErr.trim().slice(0, 300)}`,
+        ErrorCode.ERR_INTERNAL_SERVER,
+        500
+      );
+    }
+
+    const raw = await fs.readFile(rawPath);
+    const recorded = decodeS24_3LE(raw);
+    if (recorded.length < totalSamples * 0.8) {
+      throw new AppError(
+        `capture too short (${recorded.length} samples, expected ~${totalSamples})`,
+        ErrorCode.ERR_INTERNAL_SERVER,
+        500
+      );
+    }
+
+    const leadN = Math.round(leadInSec * sampleRate);
+    const levels = {
+      peakDb: Math.round(peakDb(recorded) * 10) / 10,
+      noiseFloorDb: Math.round(rmsDb(recorded.subarray(0, Math.max(1, leadN - 1000))) * 10) / 10,
+    };
+
+    const { ir, peakIndex } = deconvolve(recorded, sweep.samples);
+    const curve = irToMagnitude(ir, peakIndex, sampleRate);
+
+    const points: MeasurementPoint[] = curve.freq.map((f, i) => ({
+      freq: Math.round(f * 100) / 100,
+      db: Math.round(curve.db[i] * 100) / 100,
+    }));
+
+    return {
+      points,
+      levels,
+      sampleRate,
+      sweep: { fStart: sweep.fStart, fEnd: sweep.fEnd, durationSec: sweepSec, sampleRate },
+    };
+  } finally {
+    await fs.unlink(wavPath).catch(() => {});
+    await fs.unlink(rawPath).catch(() => {});
+  }
+}
+
+/** Capture and average `averages` runs (power-averaged, like MMM). */
+export async function capture(opts: CaptureOptions): Promise<CaptureResult> {
+  const averages = Math.max(1, Math.min(5, Math.round(opts.averages ?? 1)));
+  if (averages === 1) return captureOnce(opts);
+
+  const curves = [];
+  let last: CaptureResult | undefined;
+  for (let i = 0; i < averages; i++) {
+    const r = await captureOnce(opts);
+    last = r;
+    curves.push({ freq: r.points.map((p) => p.freq), db: r.points.map((p) => p.db) });
+  }
+  const points = averageMmM(curves);
+  return {
+    points,
+    levels: last!.levels,
+    sampleRate: last!.sampleRate,
+    sweep: last!.sweep,
+  };
+}
