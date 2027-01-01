@@ -11,7 +11,7 @@ import { spawn } from 'child_process';
 import { promises as fs } from 'fs';
 import { join } from 'path';
 import { getConfigDir } from '../configPaths.js';
-import { generateLogSweep, encodeWav48k24Mono, decodeS24_3LE } from '../dsp/sweep.js';
+import { generateLogSweep, generatePinkNoise, encodeWav48k24Mono, decodeS24_3LE } from '../dsp/sweep.js';
 import { deconvolve } from '../dsp/deconvolve.js';
 import { irToMagnitude } from '../dsp/magnitude.js';
 import { averageMmM } from '../dsp/averageMmm.js';
@@ -42,6 +42,21 @@ export interface CaptureResult {
   levels: { peakDb: number; noiseFloorDb: number };
   sampleRate: number;
   sweep: { fStart: number; fEnd: number; durationSec: number; sampleRate: number };
+}
+
+export interface LevelCheckResult {
+  /** Highest sample in dBFS while the noise played */
+  peakDb: number;
+  /** RMS of the noise window in dBFS */
+  rmsDb: number;
+  /** RMS of the quiet lead-in in dBFS */
+  noiseFloorDb: number;
+  /** Signal-to-noise margin in dB (rms − noiseFloor) */
+  snrDb: number;
+  /** Estimated SPL at the mic, when the calibration has a Sens Factor */
+  splEstimateDb?: number;
+  verdict: 'ok' | 'quiet' | 'clipping';
+  advice: string;
 }
 
 const ARECORD = () => process.env.ARECORD_BIN || 'arecord';
@@ -208,6 +223,107 @@ export async function captureOnce(opts: CaptureOptions): Promise<CaptureResult> 
       levels,
       sampleRate,
       sweep: { fStart: sweep.fStart, fEnd: sweep.fEnd, durationSec: sweepSec, sampleRate },
+    };
+  } finally {
+    await fs.unlink(wavPath).catch(() => {});
+    await fs.unlink(rawPath).catch(() => {});
+  }
+}
+
+/**
+ * "Check levels" / SPL test: play broadband (pink) noise into panmix while
+ * recording the mic, and report the input level. This is the REW Check Levels
+ * step — a quick sanity check that the mic is alive, not clipping, and at a
+ * sensible level before a real sweep is run.
+ */
+export async function levelCheck(opts: {
+  device: string;
+  sampleRate?: number;
+  noiseSec?: number;
+  sensFactorDb?: number;
+}): Promise<LevelCheckResult> {
+  const sampleRate = opts.sampleRate ?? 48000;
+  const leadInSec = 1.0;
+  const noiseSec = opts.noiseSec ?? 2.0;
+  const totalSec = leadInSec + noiseSec + 1.0;
+  const totalSamples = Math.round(totalSec * sampleRate);
+
+  const noise = generatePinkNoise({ durationSec: noiseSec, sampleRate, peakAmplitude: 0.5 });
+  const tmpDir = join(getConfigDir(), 'tmp');
+  await fs.mkdir(tmpDir, { recursive: true });
+  const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const wavPath = join(tmpDir, `levels-${stamp}.wav`);
+  const rawPath = join(tmpDir, `levels-${stamp}.raw`);
+
+  try {
+    await fs.writeFile(wavPath, encodeWav48k24Mono(noise, sampleRate));
+
+    const rec = spawn(ARECORD(), [
+      '-D', opts.device, '-c1', `-r${sampleRate}`, '-f', 'S24_3LE',
+      '-t', 'raw', '-d', String(Math.ceil(totalSec)), rawPath,
+    ], { env: process.env });
+    let recErr = '';
+    rec.stderr?.on('data', (d) => (recErr += String(d)));
+    const recExit = new Promise<number | null>((resolve) => rec.on('close', (code) => resolve(code)));
+    const recError = new Promise<never>((_resolve, reject) => rec.on('error', (err) => reject(err)));
+
+    await new Promise((r) => setTimeout(r, leadInSec * 1000));
+
+    const play = await run(PAPLAY(), [wavPath], Math.round((noiseSec + 5) * 1000), {
+      PULSE_SERVER: process.env.PULSE_SERVER || 'unix:/run/pulse/native',
+    });
+    if (play.code !== 0) {
+      rec.kill('SIGTERM');
+      throw new AppError(ErrorCode.ERR_INTERNAL_SERVER,
+        `noise playback failed (paplay exit ${play.code}): ${play.stderr.trim().slice(0, 300)}`, 500);
+    }
+
+    const recCode = await Promise.race([recExit, recError]);
+    if (recCode !== 0) {
+      throw new AppError(ErrorCode.ERR_INTERNAL_SERVER,
+        `microphone capture failed (arecord exit ${recCode}): ${recErr.trim().slice(0, 300)}`, 500);
+    }
+
+    const raw = await fs.readFile(rawPath);
+    const recorded = decodeS24_3LE(raw).slice(0, totalSamples);
+
+    const leadEnd = Math.round((leadInSec - 0.15) * sampleRate);
+    const nStart = Math.round((leadInSec + 0.1) * sampleRate);
+    const nEnd = Math.min(recorded.length, Math.round((leadInSec + noiseSec - 0.1) * sampleRate));
+
+    const noiseFloorDb = rmsDb(recorded.subarray(0, Math.max(1, leadEnd)));
+    const noiseWindow = recorded.subarray(nStart, Math.max(nStart + 1, nEnd));
+    const peak = peakDb(noiseWindow);
+    const rms = rmsDb(noiseWindow);
+    const snr = rms - noiseFloorDb;
+
+    // UMIK-1 convention: SPL ≈ 94 + (dBFS rms − Sens Factor)
+    const splEstimateDb = opts.sensFactorDb !== undefined
+      ? Math.round((94 + rms - opts.sensFactorDb) * 10) / 10
+      : undefined;
+
+    let verdict: LevelCheckResult['verdict'];
+    let advice: string;
+    if (peak > -0.3) {
+      verdict = 'clipping';
+      advice = 'Input is clipping — turn the microphone gain down (UMIK-1 has a gain switch / use the dial).';
+    } else if (rms < -45 || snr < 10) {
+      verdict = 'quiet';
+      advice = 'Signal is too quiet / close to the noise floor — turn the mic gain up or play louder.';
+    } else {
+      verdict = 'ok';
+      const headroom = Math.round((-4 - peak) * 10) / 10;
+      advice = `Level is good (${headroom.toFixed(1)} dB headroom below −4 dBFS).`;
+    }
+
+    return {
+      peakDb: Math.round(peak * 10) / 10,
+      rmsDb: Math.round(rms * 10) / 10,
+      noiseFloorDb: Math.round(noiseFloorDb * 10) / 10,
+      snrDb: Math.round(snr * 10) / 10,
+      ...(splEstimateDb !== undefined ? { splEstimateDb } : {}),
+      verdict,
+      advice,
     };
   } finally {
     await fs.unlink(wavPath).catch(() => {});

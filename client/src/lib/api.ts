@@ -549,3 +549,26 @@ export async function getCaptureJob(jobId: string): Promise<CaptureJob> {
   if (!response.ok) throw new ApiError(response.status, `Capture status failed (${response.status})`);
   return await response.json();
 }
+
+export interface LevelCheckResult {
+  peakDb: number;
+  rmsDb: number;
+  noiseFloorDb: number;
+  snrDb: number;
+  splEstimateDb?: number;
+  verdict: 'ok' | 'quiet' | 'clipping';
+  advice: string;
+}
+
+export async function levelCheck(input: { device: string; micSerial?: string }): Promise<LevelCheckResult> {
+  const response = await fetch('/api/measurements/level-check', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+  const body = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new ApiError(response.status, errorMessage(body, `Level check failed (${response.status})`));
+  }
+  return body as LevelCheckResult;
+}

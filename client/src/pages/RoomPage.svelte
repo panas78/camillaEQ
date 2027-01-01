@@ -9,7 +9,7 @@
   import { computeAutoPreampGain } from '../dsp/autoPreamp';
   import {
     listMeasurements, getMeasurement, getDemoMeasurement, deleteMeasurement, fitRoom, averageMeasurements,
-    listInputs, startCapture, getCaptureJob, type MicInput,
+    listInputs, startCapture, getCaptureJob, levelCheck, type MicInput, type LevelCheckResult,
     listMics, uploadMicCal, deleteMic, putConfig, getConfig,
     type MeasurementMeta, type MeasurementCurve, type MicCalSummary,
     type RoomBand, type FitResponse, type FitPreviewPoint,
@@ -56,6 +56,9 @@
   let captureMicSerial = '';
   let capturing = false;
   let captureStep = '';
+  let checkingLevels = false;
+  let levelResult: LevelCheckResult | null = null;
+  let levelError: string | null = null;
 
   const F_MIN = 20;
   const F_MAX = 20000;
@@ -78,6 +81,26 @@
       }
     } catch {
       inputs = [];
+    }
+  }
+
+  async function runLevelCheck() {
+    levelError = null;
+    levelResult = null;
+    if (!captureDevice) {
+      levelError = 'No capture device selected — plug in the measurement microphone and refresh.';
+      return;
+    }
+    checkingLevels = true;
+    try {
+      levelResult = await levelCheck({
+        device: captureDevice,
+        ...(captureMicSerial ? { micSerial: captureMicSerial } : {}),
+      });
+    } catch (err) {
+      levelError = err instanceof Error ? err.message : 'Level check failed';
+    } finally {
+      checkingLevels = false;
     }
   }
 
@@ -503,10 +526,26 @@
           </label>
         </div>
         <div class="row">
+          <button class="btn" on:click={runLevelCheck} disabled={capturing || checkingLevels || inputs.length === 0}
+                  title="Play broadband noise and check the input level before measuring">
+            {checkingLevels ? 'Checking…' : 'Check levels (SPL test)'}
+          </button>
           <button class="btn primary" on:click={runCapture} disabled={capturing || inputs.length === 0}>
             {capturing ? (captureStep || 'Measuring…') : 'Play sweep & measure'}
           </button>
         </div>
+
+        {#if levelError}<div class="banner err small">{levelError}</div>{/if}
+        {#if levelResult}
+          <div class="banner level {levelResult.verdict}">
+            <strong>
+              {levelResult.verdict === 'ok' ? 'Level OK' : levelResult.verdict === 'clipping' ? 'Clipping' : 'Too quiet'}
+            </strong>
+            — peak {levelResult.peakDb} dBFS · RMS {levelResult.rmsDb} dBFS · noise {levelResult.noiseFloorDb} dBFS
+            · SNR {levelResult.snrDb} dB{#if levelResult.splEstimateDb !== undefined} · ≈ {levelResult.splEstimateDb} dB SPL{/if}
+            <div class="advice">{levelResult.advice}</div>
+          </div>
+        {/if}
         <p class="hint">Waits {captureDelay} s (time to get back to the seat), then plays a 5.5 s sweep through the
           Pi's audio chain (so the loaded EQ is included) and records the microphone.
           {captureAverages > 1 ? `Repeats are power-averaged (${captureAverages}×).` : ''}</p>
@@ -927,6 +966,11 @@
   .banner.small { margin: 6px 0 0; font-size: 11px; }
   .banner.err { background: rgba(255, 90, 80, 0.14); color: #ffb4ae; }
   .banner.ok { background: rgba(0, 212, 184, 0.12); color: #b8f5ec; }
+  .banner.level { margin-top: 8px; line-height: 1.5; }
+  .banner.level.ok { background: rgba(0, 212, 184, 0.12); color: #b8f5ec; }
+  .banner.level.quiet { background: rgba(240, 168, 0, 0.14); color: #ffd88a; }
+  .banner.level.clipping { background: rgba(255, 90, 80, 0.16); color: #ffb4ae; }
+  .banner.level .advice { color: var(--ui-text-muted); font-size: 11px; margin-top: 2px; }
   .bands {
     width: 100%;
     border-collapse: collapse;

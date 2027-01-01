@@ -5,9 +5,20 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { registerMeasurementsRoutes } from '../measurements.js';
 import { parseArecordList } from '../../services/roomMeasure.js';
-import { generateLogSweep } from '../../dsp/sweep.js';
+import { generateLogSweep, generatePinkNoise } from '../../dsp/sweep.js';
 import { deconvolve } from '../../dsp/deconvolve.js';
 import { logGrid } from '../../dsp/measurementSchema.js';
+
+const LEVEL_LIST = `**** List of CAPTURE Hardware Devices ****
+card 2: Umik1 [Umik-1  Gain: 18dB], device 0: USB Audio [USB Audio]
+`;
+
+const CAL_TEXT = `"Sens Factor =-2.010dB, SERNO: 7012345"
+10.054\t-1.234
+20.0\t-0.500
+1000.0\t0.000
+20000.0\t1.500
+`;
 
 const ARECORD_LIST = `**** List of CAPTURE Hardware Devices ****
 card 0: UAC2Gadget [UAC2_Gadget], device 0: UAC2 Gadget [UAC2_Gadget]
@@ -217,5 +228,118 @@ exit 0
     }
     expect(job.state).toBe('error');
     expect(job.error).toMatch(/no signal/i);
+  }, 30000);
+});
+
+describe('check levels (SPL test)', () => {
+  let app: FastifyInstance;
+  let dir: string;
+  let levelListFile: string;
+  const originalEnv = { ...process.env };
+
+  beforeAll(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'ceq-levels-'));
+    const sr = 48000;
+    // Fixture: 1 s silence, then 2 s of pink noise at peak 0.25 (−12 dBFS peak)
+    const noise = generatePinkNoise({ durationSec: 2, sampleRate: sr, peakAmplitude: 0.25 });
+    const rec = new Float32Array(Math.round(4 * sr));
+    const offset = sr;
+    for (let i = 0; i < noise.length; i++) rec[offset + i] = noise[i];
+    const fixture = join(dir, 'level.raw');
+    await writeFile(fixture, encodeS24(rec));
+
+    levelListFile = join(dir, 'list.txt');
+    await writeFile(levelListFile, LEVEL_LIST);
+
+    const fakeArecord = join(dir, 'arecord');
+    await writeFile(fakeArecord, `#!/bin/sh
+if [ "$1" = "-l" ]; then
+  cat "${levelListFile}"
+  exit 0
+fi
+for last; do :; done
+cp "${fixture}" "$last"
+exit 0
+`);
+    await chmod(fakeArecord, 0o755);
+    const fakePaplay = join(dir, 'paplay');
+    await writeFile(fakePaplay, '#!/bin/sh\nexit 0\n');
+    await chmod(fakePaplay, 0o755);
+
+    process.env.CONFIG_DIR = dir;
+    process.env.ARECORD_BIN = fakeArecord;
+    process.env.PAPLAY_BIN = fakePaplay;
+    app = Fastify({ logger: false });
+    registerMeasurementsRoutes(app);
+    await app.ready();
+  });
+
+  afterAll(async () => {
+    await app.close();
+    process.env = originalEnv;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('reports peak/rms/noise floor and an ok verdict for a sensible level', async () => {
+    const res = await app.inject({
+      method: 'POST', url: '/api/measurements/level-check',
+      payload: { device: 'hw:CARD=Umik-1,DEV=0' },
+    });
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.verdict).toBe('ok');
+    expect(body.peakDb).toBeGreaterThan(-14);
+    expect(body.peakDb).toBeLessThan(-9);
+    expect(body.rmsDb).toBeLessThan(body.peakDb);
+    expect(body.noiseFloorDb).toBeLessThan(-100);
+    expect(body.snrDb).toBeGreaterThan(40);
+  }, 30000);
+
+  it('estimates SPL from the mic Sens Factor', async () => {
+    const up = await app.inject({
+      method: 'POST', url: '/api/mics',
+      payload: { text: CAL_TEXT.replace('7012345', '7012345') },
+    });
+    expect(up.statusCode).toBe(201);
+    const res = await app.inject({
+      method: 'POST', url: '/api/measurements/level-check',
+      payload: { device: 'hw:CARD=Umik-1,DEV=0', micSerial: '7012345' },
+    });
+    const body = JSON.parse(res.body);
+    expect(typeof body.splEstimateDb).toBe('number');
+    // SPL ≈ 94 + (rms − (−2.01))
+    expect(body.splEstimateDb).toBeCloseTo(94 + body.rmsDb + 2.01, 0);
+  }, 30000);
+
+  it('rejects an unknown device', async () => {
+    const res = await app.inject({
+      method: 'POST', url: '/api/measurements/level-check',
+      payload: { device: 'hw:CARD=Nope,DEV=0' },
+    });
+    expect(res.statusCode).toBe(400);
+  });
+
+  it('flags a silent input as quiet', async () => {
+    const silent = join(dir, 'silent.raw');
+    await writeFile(silent, Buffer.alloc(48000 * 3 * 5));
+    const fakeArecord = join(dir, 'arecord-silent');
+    await writeFile(fakeArecord, `#!/bin/sh
+if [ "$1" = "-l" ]; then
+  cat "${levelListFile}"
+  exit 0
+fi
+for last; do :; done
+cp "${silent}" "$last"
+exit 0
+`);
+    await chmod(fakeArecord, 0o755);
+    process.env.ARECORD_BIN = fakeArecord;
+
+    const res = await app.inject({
+      method: 'POST', url: '/api/measurements/level-check',
+      payload: { device: 'hw:CARD=Umik-1,DEV=0' },
+    });
+    const body = JSON.parse(res.body);
+    expect(body.verdict).toBe('quiet');
   }, 30000);
 });

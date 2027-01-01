@@ -6,7 +6,7 @@ import { sumResponseDb, type RoomBand } from '../dsp/response.js';
 import { logGrid, type MeasurementV1, type MeasurementPoint } from '../dsp/measurementSchema.js';
 import { averageMmM, AverageError } from '../dsp/averageMmm.js';
 import { AppError, ErrorCode } from '../types/errors.js';
-import { listInputs, capture, type CaptureOptions } from '../services/roomMeasure.js';
+import { listInputs, capture, levelCheck, type CaptureOptions } from '../services/roomMeasure.js';
 import { applyMicCalibration } from '../dsp/magnitude.js';
 import { parseMicCal } from '../dsp/calFile.js';
 
@@ -197,6 +197,40 @@ export function registerMeasurementsRoutes(app: FastifyInstance): void {
 
   // Capture-capable ALSA inputs (for the measure card)
   app.get('/api/measurements/inputs', async () => listInputs());
+
+  // Check levels (SPL test): play pink noise and report the mic input level
+  app.post('/api/measurements/level-check', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['device'],
+        properties: {
+          device: { type: 'string' },
+          micSerial: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+    },
+  }, async (request) => {
+    const body = request.body as { device: string; micSerial?: string };
+
+    const inputs = await listInputs();
+    if (!inputs.some((i) => i.device === body.device)) {
+      throw new AppError(ErrorCode.ERR_BAD_REQUEST, `unknown capture device: ${body.device}`, 400);
+    }
+
+    let sensFactorDb: number | undefined;
+    if (body.micSerial) {
+      try {
+        const mic = await lib.getMic(body.micSerial);
+        sensFactorDb = parseMicCal(mic.text).sensFactorDb;
+      } catch {
+        // calibration missing → skip the SPL estimate
+      }
+    }
+
+    return levelCheck({ device: body.device, ...(sensFactorDb !== undefined ? { sensFactorDb } : {}) });
+  });
 
   // Start a real measurement: play the sweep + record the mic, asynchronously
   app.post('/api/measurements/capture', {

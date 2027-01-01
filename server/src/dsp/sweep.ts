@@ -125,3 +125,56 @@ export function decodeS24_3LE(raw: Buffer | Uint8Array): Float32Array {
   }
   return out;
 }
+
+/**
+ * Pink noise (approximately 1/f, Paul Kellet's economy filter) with short
+ * fades — used for the "check levels" (SPL test), the way REW's Check Levels
+ * plays broadband noise to show whether the input level has headroom.
+ */
+export function generatePinkNoise(opts: {
+  durationSec?: number;
+  sampleRate?: number;
+  peakAmplitude?: number;
+  fadeSec?: number;
+  seed?: number;
+} = {}): Float32Array {
+  const { durationSec = 2, sampleRate = 48000, peakAmplitude = 0.5, fadeSec = 0.02, seed = 1 } = opts;
+  const n = Math.round(durationSec * sampleRate);
+  const out = new Float32Array(n);
+
+  let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
+  let s = seed >>> 0 || 1;
+  const rnd = () => {
+    // xorshift32 → [-1, 1)
+    s ^= s << 13; s >>>= 0;
+    s ^= s >> 17;
+    s ^= s << 5; s >>>= 0;
+    return (s / 0x80000000) - 1;
+  };
+
+  let peak = 0;
+  for (let i = 0; i < n; i++) {
+    const white = rnd();
+    b0 = 0.99886 * b0 + white * 0.0555179;
+    b1 = 0.99332 * b1 + white * 0.0750759;
+    b2 = 0.96900 * b2 + white * 0.1538520;
+    b3 = 0.86650 * b3 + white * 0.3104856;
+    b4 = 0.55000 * b4 + white * 0.5329522;
+    b5 = -0.7616 * b5 - white * 0.0168980;
+    const pink = b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362;
+    b6 = white * 0.115926;
+    out[i] = pink;
+    peak = Math.max(peak, Math.abs(pink));
+  }
+
+  const scale = peak > 0 ? peakAmplitude / peak : 1;
+  const fadeN = Math.max(1, Math.round(fadeSec * sampleRate));
+  for (let i = 0; i < n; i++) {
+    let v = out[i] * scale;
+    if (i < fadeN) v *= 0.5 * (1 - Math.cos((Math.PI * i) / fadeN));
+    const fromEnd = n - 1 - i;
+    if (fromEnd < fadeN) v *= 0.5 * (1 - Math.cos((Math.PI * fromEnd) / fadeN));
+    out[i] = v;
+  }
+  return out;
+}
