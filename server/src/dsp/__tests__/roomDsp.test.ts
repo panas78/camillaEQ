@@ -279,3 +279,53 @@ describe('applyMicCalibration', () => {
     expect(applyMicCalibration(curve, { points: [] })).toEqual(curve);
   });
 });
+
+describe('generic microphone calibration files', () => {
+  it('accepts comma-separated CSV with a header row', () => {
+    const text = `Frequency, dB
+20, -1.5
+100, -0.4
+1000, 0.0
+10000, 1.2
+20000, 2.0
+`;
+    const cal = parseUmikCal(text);
+    expect(cal.points.length).toBe(5);
+    expect(cal.points[0]).toEqual({ freq: 20, db: -1.5 });
+    expect(cal.points[2]).toEqual({ freq: 1000, db: 0 });
+  });
+
+  it('accepts a # comment header and space-separated columns', () => {
+    const text = `# My mic calibration
+# Serial: EMM6-4411
+10 -2.0
+100 -0.5
+1000 0.0
+10000 0.8
+`;
+    const cal = parseUmikCal(text);
+    expect(cal.points.length).toBe(4);
+    expect(cal.serial).toBe('EMM6-4411');
+  });
+
+  it('reads a serial from S/N or Serial lines', () => {
+    expect(parseUmikCal('S/N: AB-12345\n20 -1\n100 0\n1000 0\n10000 1').serial).toBe('AB-12345');
+    expect(parseUmikCal('Serial: 99887\n20 -1\n100 0\n1000 0\n10000 1').serial).toBe('99887');
+  });
+
+  it('ignores extra columns (e.g. second angle)', () => {
+    const text = `20\t-1.0\t-0.9
+100\t-0.2\t-0.1
+1000\t0.0\t0.0
+10000\t0.5\t0.4
+`;
+    const cal = parseUmikCal(text);
+    expect(cal.points.length).toBe(4);
+    expect(cal.points[0].db).toBe(-1.0);
+  });
+
+  it('leaves serial as unknown when the file has none', () => {
+    const cal = parseUmikCal('20 -1\n100 0\n1000 0\n10000 1');
+    expect(cal.serial).toBe('unknown');
+  });
+});

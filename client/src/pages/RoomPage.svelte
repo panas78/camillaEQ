@@ -43,6 +43,7 @@
   let calError: string | null = null;
   let calNotice: string | null = null;
   let calInput: HTMLInputElement;
+  let calLabel = '';
 
   const F_MIN = 20;
   const F_MAX = 20000;
@@ -119,9 +120,14 @@
     if (!file) return;
     try {
       const text = await file.text();
-      const summary = await uploadMicCal(text);
+      // Label wins; otherwise fall back to the file name when the file has no
+      // serial of its own, so two generic mics do not overwrite "unknown".
+      const hasSerial = /(SERNO|serial|S\s*\/\s*N|\bSN\b)\s*[:=#]/i.test(text);
+      const label = calLabel.trim() || (hasSerial ? '' : file.name.replace(/\.[^.]+$/, ''));
+      const summary = await uploadMicCal(text, label || undefined);
       calNotice = `Calibration stored: mic ${summary.serial}, ${summary.points} points` +
         (summary.sensFactorDb !== undefined ? ` (Sens Factor ${summary.sensFactorDb} dB)` : '') + '.';
+      calLabel = '';
       mics = await listMics();
     } catch (err) {
       calError = err instanceof Error ? err.message : 'Upload failed';
@@ -383,12 +389,16 @@
 
       <section class="card">
         <h2>Microphone calibration</h2>
-        <p class="hint">Upload the UMIK-1 calibration file (<code>.txt</code> from miniDSP).</p>
+        <p class="hint">Upload a calibration file for any measurement microphone — two columns of
+          frequency (Hz) and dB, from miniDSP, Dayton, Behringer, REW or a mic's own download.</p>
+        <div class="row">
+          <input class="text" placeholder="Mic name / serial (optional)" bind:value={calLabel} />
+        </div>
         <input
           bind:this={calInput}
           class="file"
           type="file"
-          accept=".txt,text/plain"
+          accept=".txt,.csv,.cal,text/plain"
           on:change={onCalFileChosen}
         />
         {#if calError}<div class="banner err small">{calError}</div>{/if}

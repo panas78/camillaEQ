@@ -2,7 +2,7 @@ import { promises as fs } from 'fs';
 import { join } from 'path';
 import { AppError, ErrorCode } from '../types/errors.js';
 import { getConfigDir } from '../configPaths.js';
-import { parseUmikCal, CalFileError } from '../dsp/calFile.js';
+import { parseMicCal, CalFileError } from '../dsp/calFile.js';
 import type { MeasurementV1, MicCalibration } from '../dsp/measurementSchema.js';
 
 export interface MeasurementMeta {
@@ -151,11 +151,11 @@ export class MeasurementsLibrary {
     }
   }
 
-  /** Parse and store a UMIK-1 calibration text file. Returns the parsed summary. */
+  /** Parse and store a microphone calibration file (any mic). Returns the parsed summary. */
   async saveMicCal(text: string, serialOverride?: string): Promise<Omit<StoredMic, 'text'>> {
     let cal: MicCalibration;
     try {
-      cal = parseUmikCal(text);
+      cal = parseMicCal(text);
     } catch (err) {
       if (err instanceof CalFileError) {
         throw new AppError(err.message, ErrorCode.ERR_BAD_REQUEST, 400);

@@ -195,7 +195,7 @@ export function registerMeasurementsRoutes(app: FastifyInstance): void {
 
   app.get('/api/mics', async () => lib.listMics());
 
-  // Upload a UMIK-1 calibration file as plain text or JSON { text, serial? }
+  // Upload a microphone calibration file as plain text or JSON { text, serial? }
   app.post('/api/mics', async (request, reply) => {
     const body = request.body as any;
     let text: string | undefined;

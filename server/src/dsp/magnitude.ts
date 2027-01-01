@@ -111,8 +111,8 @@ export function interpolateLog(freq: number[], values: number[], at: number): nu
 /**
  * Apply a mic calibration file to a curve.
  *
- * UMIK-1 calibration files list the correction to be **subtracted** from the
- * measured response, so corrected = measured − cal(f).
+ * Microphone calibration files list the correction to be **subtracted** from
+ * the measured response, so corrected = measured − cal(f).
  */
 export function applyMicCalibration(
   curve: MeasurementCurve,

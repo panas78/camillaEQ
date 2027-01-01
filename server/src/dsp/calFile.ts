@@ -1,12 +1,17 @@
 /**
- * Parser for miniDSP UMIK-1 calibration files (uploaded from the UI).
+ * Parser for microphone calibration files (uploaded from the UI).
  *
- * The file is plain text: an optional quoted header line
+ * Any plain-text file of `frequency dB` pairs works — UMIK-1/UMIK-2, Dayton,
+ * Behringer, Earthworks, REW exports, etc. Accepted shapes:
  *
- *   "Sens Factor =-2.010dB, SERNO: 7012345"
+ *   "Sens Factor =-2.010dB, SERNO: 7012345"   optional quoted header
+ *   20<TAB -0.5                                tab / space / comma / semicolon
+ *   "100, -0.2"                                quoted, comma-separated
+ *   1000 0.0                                   plain two columns
  *
- * followed by lines of `freq<TAB or space>dB` pairs (0-degree or 90-degree
- * file). The listed value is the correction to subtract from the measurement.
+ * Header lines are skipped; a serial (SERNO / S/N / Serial) and Sens Factor
+ * are read when present but not required. Values are the correction to
+ * subtract from the measurement.
  */
 
 import type { MicCalibration, MeasurementPoint } from './measurementSchema.js';
@@ -15,7 +20,7 @@ const MAX_FILE_BYTES = 256 * 1024;
 
 export class CalFileError extends Error {}
 
-export function parseUmikCal(text: string): MicCalibration {
+export function parseMicCal(text: string): MicCalibration {
   if (typeof text !== 'string' || text.trim().length === 0) {
     throw new CalFileError('calibration file is empty');
   }
@@ -33,7 +38,9 @@ export function parseUmikCal(text: string): MicCalibration {
     if (!line) continue;
 
     if (serial === undefined) {
-      const s = line.match(/SERNO\s*:\s*([0-9A-Za-z-]+)/i);
+      const s =
+        line.match(/SERNO\s*[:=]\s*([0-9A-Za-z][0-9A-Za-z._-]*)/i) ||
+        line.match(/(?:serial|S\s*\/\s*N|SN)\s*[:=#]\s*([0-9A-Za-z][0-9A-Za-z._-]*)/i);
       if (s) serial = s[1];
     }
     if (sensFactorDb === undefined) {
@@ -41,12 +48,17 @@ export function parseUmikCal(text: string): MicCalibration {
       if (sf) sensFactorDb = Number(sf[1]);
     }
 
-    // Data rows: two numbers separated by tab/space/semicolon/comma. Minidsp
-    // files use tabs; some exports quote the pairs and separate with ';'.
+    // Skip comment lines
+    if (line.startsWith('#') || line.startsWith('*') || line.startsWith(';')) continue;
+
+    // Data rows: first two numbers, separated by tab/space/semicolon/comma.
+    // Minidsp files use tabs; others quote the pairs, use ';' or ',' or add
+    // trailing columns (e.g. a second mic angle) — only the first two matter.
     const cleaned = raw.replace(/"/g, ' ').replace(/[;,\t]/g, ' ').trim();
     if (!cleaned) continue;
-    const cols = cleaned.split(/\s+/);
-    if (cols.length !== 2) continue;
+    const numeric = cleaned.split(/\s+/).filter((c) => /^[+-]?\d/.test(c));
+    if (numeric.length < 2) continue;
+    const cols = numeric;
     const freq = Number(cols[0]);
     const db = Number(cols[1]);
     if (!/^[+-]?\d/.test(cols[0]) || !/^[+-]?\d/.test(cols[1])) continue;
@@ -57,7 +69,7 @@ export function parseUmikCal(text: string): MicCalibration {
 
   if (points.length < 4) {
     throw new CalFileError(
-      `not a calibration file: found ${points.length} frequency/data pairs (need at least 4)`
+      `not a calibration file: found ${points.length} frequency/dB pairs (need at least 4)`
     );
   }
 
@@ -74,3 +86,6 @@ export function parseUmikCal(text: string): MicCalibration {
     points: deduped,
   };
 }
+
+/** Backwards-compatible alias — the parser is generic (any microphone). */
+export const parseUmikCal = parseMicCal;
