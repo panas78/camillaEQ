@@ -193,7 +193,7 @@
         device: captureDevice,
         name,
         averages: Number(captureAverages) || 1,
-        delaySec: Number(captureDelay) || 0,
+        delaySec: Math.max(0, Math.min(60, Math.round(Number(captureDelay) || 0))),
         ...(captureMicSerial ? { micSerial: captureMicSerial } : {}),
       });
       // Poll the job
@@ -580,12 +580,8 @@
           <input class="text" placeholder="Measurement name (optional)" bind:value={captureName} />
         </div>
         <div class="row capture-row">
-          <label class="num inline"><span>Start delay</span>
-            <select bind:value={captureDelay}>
-              <option value={5}>5 s</option>
-              <option value={10}>10 s</option>
-              <option value={20}>20 s</option>
-            </select>
+          <label class="num inline"><span>Start delay (s)</span>
+            <input type="number" min="0" max="60" step="1" bind:value={captureDelay} />
           </label>
           <label class="num inline"><span>Repeats</span>
             <input type="number" min="1" max="5" step="1" bind:value={captureAverages} />
