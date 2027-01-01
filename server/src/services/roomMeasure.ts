@@ -75,7 +75,7 @@ function run(bin: string, args: string[], timeoutMs: number, env?: NodeJS.Proces
     let stderr = '';
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
-      reject(new AppError(`command timed out: ${bin} ${args.join(' ')}`, ErrorCode.ERR_SHELL_TIMEOUT, 408));
+      reject(new AppError(ErrorCode.ERR_SHELL_TIMEOUT, `command timed out: ${bin} ${args.join(' ')}`, 408));
     }, timeoutMs);
     child.stdout?.on('data', (d) => (stdout += String(d)));
     child.stderr?.on('data', (d) => (stderr += String(d)));
@@ -144,7 +144,7 @@ export async function captureOnce(opts: CaptureOptions): Promise<CaptureResult> 
       '-D', opts.device,
       '-c1', `-r${sampleRate}`, '-f', 'S24_3LE',
       '-t', 'raw',
-      '-d', totalSec.toFixed(1),
+      '-d', String(Math.ceil(totalSec)), // arecord wants an integer
       rawPath,
     ], { env: process.env });
 
@@ -164,31 +164,20 @@ export async function captureOnce(opts: CaptureOptions): Promise<CaptureResult> 
     });
     if (play.code !== 0) {
       rec.kill('SIGTERM');
-      throw new AppError(
-        `sweep playback failed (paplay exit ${play.code}): ${play.stderr.trim().slice(0, 300)}`,
-        ErrorCode.ERR_INTERNAL_SERVER,
-        500
-      );
+      throw new AppError(ErrorCode.ERR_INTERNAL_SERVER, `sweep playback failed (paplay exit ${play.code}): ${play.stderr.trim().slice(0, 300)}`, 500);
     }
 
     // Wait for the recording window to finish (arecord stops after totalSec)
     const recCode = await Promise.race([recExit, recError]);
     if (recCode !== 0) {
-      throw new AppError(
-        `microphone capture failed (arecord exit ${recCode}): ${recErr.trim().slice(0, 300)}`,
-        ErrorCode.ERR_INTERNAL_SERVER,
-        500
-      );
+      throw new AppError(ErrorCode.ERR_INTERNAL_SERVER, `microphone capture failed (arecord exit ${recCode}): ${recErr.trim().slice(0, 300)}`, 500);
     }
 
     const raw = await fs.readFile(rawPath);
-    const recorded = decodeS24_3LE(raw);
+    // arecord stopped at the whole second — trim to the intended window
+    const recorded = decodeS24_3LE(raw).slice(0, totalSamples);
     if (recorded.length < totalSamples * 0.8) {
-      throw new AppError(
-        `capture too short (${recorded.length} samples, expected ~${totalSamples})`,
-        ErrorCode.ERR_INTERNAL_SERVER,
-        500
-      );
+      throw new AppError(ErrorCode.ERR_INTERNAL_SERVER, `capture too short (${recorded.length} samples, expected ~${totalSamples})`, 500);
     }
 
     const leadN = Math.round(leadInSec * sampleRate);
@@ -196,6 +185,13 @@ export async function captureOnce(opts: CaptureOptions): Promise<CaptureResult> 
       peakDb: Math.round(peakDb(recorded) * 10) / 10,
       noiseFloorDb: Math.round(rmsDb(recorded.subarray(0, Math.max(1, leadN - 1000))) * 10) / 10,
     };
+
+    // Silence means the mic is muted / not routed / wrong device — a
+    // deconvolution of nothing is a flat line, which would look like a perfect
+    // room. Refuse instead.
+    if (levels.peakDb < -60) {
+      throw new AppError(ErrorCode.ERR_BAD_REQUEST, `no signal captured (peak ${levels.peakDb} dBFS) — check the microphone, its gain and the input device`, 422);
+    }
 
     const { ir, peakIndex } = deconvolve(recorded, sweep.samples);
     const curve = irToMagnitude(ir, peakIndex, sampleRate);

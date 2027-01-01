@@ -143,3 +143,62 @@ exit 0
     expect(m.levels.noiseFloorDb).toBeLessThan(-100);
   }, 30000);
 });
+
+describe('capture refuses silence', () => {
+  let app: FastifyInstance;
+  let dir: string;
+  const originalEnv = { ...process.env };
+
+  beforeAll(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'ceq-silent-'));
+    const silent = join(dir, 'silent.raw');
+    await writeFile(silent, Buffer.alloc(48000 * 3 * 9)); // 9 s of zeros
+
+    const fakeList = `**** List of CAPTURE Hardware Devices ****
+card 2: Umik1 [Umik-1  Gain: 18dB], device 0: USB Audio [USB Audio]
+`;
+    const fakeArecord = join(dir, 'arecord');
+    await writeFile(fakeArecord, `#!/bin/sh
+if [ "$1" = "-l" ]; then
+  printf '%s' "${fakeList.replace(/"/g, '\"')}"
+  exit 0
+fi
+for last; do :; done
+cp "${silent}" "$last"
+exit 0
+`);
+    await chmod(fakeArecord, 0o755);
+    const fakePaplay = join(dir, 'paplay');
+    await writeFile(fakePaplay, '#!/bin/sh\nexit 0\n');
+    await chmod(fakePaplay, 0o755);
+
+    process.env.CONFIG_DIR = dir;
+    process.env.ARECORD_BIN = fakeArecord;
+    process.env.PAPLAY_BIN = fakePaplay;
+    app = Fastify({ logger: false });
+    registerMeasurementsRoutes(app);
+    await app.ready();
+  });
+
+  afterAll(async () => {
+    await app.close();
+    process.env = originalEnv;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('reports an error instead of a fake flat measurement', async () => {
+    const start = await app.inject({
+      method: 'POST', url: '/api/measurements/capture',
+      payload: { device: 'hw:CARD=Umik-1,DEV=0', name: 'Silent' },
+    });
+    const { jobId } = JSON.parse(start.body);
+    let job: any;
+    for (let i = 0; i < 80; i++) {
+      job = JSON.parse((await app.inject({ method: 'GET', url: `/api/measurements/capture/${jobId}` })).body);
+      if (job.state !== 'running') break;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    expect(job.state).toBe('error');
+    expect(job.error).toMatch(/no signal/i);
+  }, 30000);
+});

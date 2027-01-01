@@ -18,7 +18,7 @@ function safeId(raw: string): string {
     .replace(/[^a-z0-9._-]+/g, '-')
     .replace(/^-+|-+$/g, '');
   if (!id || id === '.' || id === '..') {
-    throw new AppError('Invalid id', ErrorCode.ERR_BAD_REQUEST, 400);
+    throw new AppError(ErrorCode.ERR_BAD_REQUEST, 'Invalid id', 400);
   }
   return id;
 }
@@ -88,7 +88,7 @@ export class RoomTargetsLibrary {
       await fs.unlink(path);
     } catch (err: any) {
       if (err?.code === 'ENOENT') {
-        throw new AppError(`Target not found: ${id}`, ErrorCode.ERR_NOT_FOUND, 404);
+        throw new AppError(ErrorCode.ERR_NOT_FOUND, `Target not found: ${id}`, 404);
       }
       throw err;
     }

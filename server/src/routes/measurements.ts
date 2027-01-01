@@ -220,7 +220,7 @@ export function registerMeasurementsRoutes(app: FastifyInstance): void {
     // currently present inputs.
     const inputs = await listInputs();
     if (!inputs.some((i) => i.device === body.device)) {
-      throw new AppError(`unknown capture device: ${body.device}`, ErrorCode.ERR_BAD_REQUEST, 400);
+      throw new AppError(ErrorCode.ERR_BAD_REQUEST, `unknown capture device: ${body.device}`, 400);
     }
 
     const id = `cap-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -275,7 +275,7 @@ export function registerMeasurementsRoutes(app: FastifyInstance): void {
   app.get('/api/measurements/capture/:jobId', async (request) => {
     const { jobId } = request.params as { jobId: string };
     const job = jobs.get(jobId);
-    if (!job) throw new AppError(`capture job not found: ${jobId}`, ErrorCode.ERR_NOT_FOUND, 404);
+    if (!job) throw new AppError(ErrorCode.ERR_NOT_FOUND, `capture job not found: ${jobId}`, 404);
     return job;
   });
 
@@ -307,7 +307,7 @@ export function registerMeasurementsRoutes(app: FastifyInstance): void {
       points = averageMmM(curves);
     } catch (err) {
       if (err instanceof AverageError) {
-        throw new AppError(err.message, ErrorCode.ERR_BAD_REQUEST, 400);
+        throw new AppError(ErrorCode.ERR_BAD_REQUEST, err.message, 400);
       }
       throw err;
     }

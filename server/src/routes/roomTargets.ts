@@ -39,7 +39,7 @@ export function registerRoomTargetsRoutes(app: FastifyInstance): void {
         options = targetOptionsFromPoints(parseTargetText(body.text).points);
       } catch (err) {
         if (err instanceof TargetFileError) {
-          throw new AppError(err.message, ErrorCode.ERR_BAD_REQUEST, 400);
+          throw new AppError(ErrorCode.ERR_BAD_REQUEST, err.message, 400);
         }
         throw err;
       }

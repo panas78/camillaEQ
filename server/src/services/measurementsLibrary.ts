@@ -34,7 +34,7 @@ function safeId(raw: string): string {
     .replace(/[^a-z0-9._-]+/g, '-')
     .replace(/^-+|-+$/g, '');
   if (!id || id === '.' || id === '..') {
-    throw new AppError('Invalid id', ErrorCode.ERR_BAD_REQUEST, 400);
+    throw new AppError(ErrorCode.ERR_BAD_REQUEST, 'Invalid id', 400);
   }
   return id;
 }
@@ -90,7 +90,7 @@ export class MeasurementsLibrary {
       return JSON.parse(await fs.readFile(path, 'utf8')) as MeasurementV1;
     } catch (err: any) {
       if (err?.code === 'ENOENT') {
-        throw new AppError(`Measurement not found: ${id}`, ErrorCode.ERR_NOT_FOUND, 404);
+        throw new AppError(ErrorCode.ERR_NOT_FOUND, `Measurement not found: ${id}`, 404);
       }
       throw err;
     }
@@ -110,7 +110,7 @@ export class MeasurementsLibrary {
       await fs.unlink(path);
     } catch (err: any) {
       if (err?.code === 'ENOENT') {
-        throw new AppError(`Measurement not found: ${id}`, ErrorCode.ERR_NOT_FOUND, 404);
+        throw new AppError(ErrorCode.ERR_NOT_FOUND, `Measurement not found: ${id}`, 404);
       }
       throw err;
     }
@@ -145,7 +145,7 @@ export class MeasurementsLibrary {
       return JSON.parse(await fs.readFile(path, 'utf8')) as StoredMic;
     } catch (err: any) {
       if (err?.code === 'ENOENT') {
-        throw new AppError(`Microphone calibration not found: ${serial}`, ErrorCode.ERR_NOT_FOUND, 404);
+        throw new AppError(ErrorCode.ERR_NOT_FOUND, `Microphone calibration not found: ${serial}`, 404);
       }
       throw err;
     }
@@ -158,7 +158,7 @@ export class MeasurementsLibrary {
       cal = parseMicCal(text);
     } catch (err) {
       if (err instanceof CalFileError) {
-        throw new AppError(err.message, ErrorCode.ERR_BAD_REQUEST, 400);
+        throw new AppError(ErrorCode.ERR_BAD_REQUEST, err.message, 400);
       }
       throw err;
     }
@@ -182,7 +182,7 @@ export class MeasurementsLibrary {
       await fs.unlink(path);
     } catch (err: any) {
       if (err?.code === 'ENOENT') {
-        throw new AppError(`Microphone calibration not found: ${serial}`, ErrorCode.ERR_NOT_FOUND, 404);
+        throw new AppError(ErrorCode.ERR_NOT_FOUND, `Microphone calibration not found: ${serial}`, 404);
       }
       throw err;
     }
