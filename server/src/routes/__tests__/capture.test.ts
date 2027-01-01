@@ -343,3 +343,93 @@ exit 0
     expect(body.verdict).toBe('quiet');
   }, 30000);
 });
+
+describe('live level meter (SPL bars)', () => {
+  let app: FastifyInstance;
+  let dir: string;
+  const originalEnv = { ...process.env };
+
+  beforeAll(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'ceq-meter-'));
+    const sr = 48000;
+    const noise = generatePinkNoise({ durationSec: 2, sampleRate: sr, peakAmplitude: 0.25 });
+    const rec = new Float32Array(Math.round(2.5 * sr));
+    for (let i = 0; i < noise.length; i++) rec[i] = noise[i];
+    const fixture = join(dir, 'meter.raw');
+    await writeFile(fixture, encodeS24(rec));
+
+    const fakeArecord = join(dir, 'arecord');
+    // `-l` prints the device list; otherwise stream the fixture to stdout ("-")
+    await writeFile(fakeArecord, `#!/bin/sh
+if [ "$1" = "-l" ]; then
+  cat "${join(dir, 'list.txt')}"
+  exit 0
+fi
+cat "${fixture}"
+exit 0
+`);
+    await chmod(fakeArecord, 0o755);
+    await writeFile(join(dir, 'list.txt'), LEVEL_LIST);
+    const fakePaplay = join(dir, 'paplay');
+    await writeFile(fakePaplay, '#!/bin/sh\nexit 0\n');
+    await chmod(fakePaplay, 0o755);
+
+    process.env.CONFIG_DIR = dir;
+    process.env.ARECORD_BIN = fakeArecord;
+    process.env.PAPLAY_BIN = fakePaplay;
+    app = Fastify({ logger: false });
+    registerMeasurementsRoutes(app);
+    await app.ready();
+  });
+
+  afterAll(async () => {
+    await app.close();
+    process.env = originalEnv;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('streams RMS blocks, peak and RMS while running, then completes', async () => {
+    const start = await app.inject({
+      method: 'POST', url: '/api/measurements/meter',
+      payload: { device: 'hw:CARD=Umik-1,DEV=0', durationSec: 2, playNoise: false },
+    });
+    expect(start.statusCode).toBe(201);
+    const { id } = JSON.parse(start.body);
+
+    let snap: any;
+    for (let i = 0; i < 80; i++) {
+      snap = JSON.parse((await app.inject({ method: 'GET', url: `/api/measurements/meter/${id}` })).body);
+      if (snap.state !== 'running') break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    expect(snap.state).toBe('done');
+    expect(snap.levelsDb.length).toBeGreaterThan(10);
+    // 50 ms blocks of a −12 dBFS peak pink noise
+    expect(snap.peakDb).toBeGreaterThan(-14);
+    expect(snap.peakDb).toBeLessThan(-9);
+    expect(snap.rmsDb).toBeLessThan(snap.peakDb);
+    expect(snap.rmsDb).toBeGreaterThan(-30);
+  }, 30000);
+
+  it('reports the noise level we played when playNoise is on', async () => {
+    const start = await app.inject({
+      method: 'POST', url: '/api/measurements/meter',
+      payload: { device: 'hw:CARD=Umik-1,DEV=0', durationSec: 1, playNoise: true },
+    });
+    const { id } = JSON.parse(start.body);
+    const snap = JSON.parse((await app.inject({ method: 'GET', url: `/api/measurements/meter/${id}` })).body);
+    expect(typeof snap.outRmsDb).toBe('number');
+    expect(snap.outRmsDb).toBeLessThan(0);
+    await app.inject({ method: 'DELETE', url: `/api/measurements/meter/${id}` });
+  });
+
+  it('rejects an unknown device and unknown session', async () => {
+    const bad = await app.inject({
+      method: 'POST', url: '/api/measurements/meter',
+      payload: { device: 'hw:CARD=Nope,DEV=0' },
+    });
+    expect(bad.statusCode).toBe(400);
+    const missing = await app.inject({ method: 'GET', url: '/api/measurements/meter/nope' });
+    expect(missing.statusCode).toBe(404);
+  });
+});

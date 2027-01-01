@@ -572,3 +572,39 @@ export async function levelCheck(input: { device: string; micSerial?: string }):
   }
   return body as LevelCheckResult;
 }
+
+export interface MeterSnapshot {
+  id: string;
+  device: string;
+  state: 'running' | 'done' | 'error';
+  error?: string;
+  levelsDb: number[];
+  peakDb: number;
+  rmsDb: number;
+  outRmsDb?: number;
+  startedAt: string;
+  durationSec: number;
+}
+
+export async function startMeter(input: { device: string; durationSec?: number; playNoise?: boolean }): Promise<MeterSnapshot> {
+  const response = await fetch('/api/measurements/meter', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+  const body = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new ApiError(response.status, errorMessage(body, `Meter failed (${response.status})`));
+  }
+  return body as MeterSnapshot;
+}
+
+export async function getMeter(id: string): Promise<MeterSnapshot> {
+  const response = await fetch(`/api/measurements/meter/${encodeURIComponent(id)}`);
+  if (!response.ok) throw new ApiError(response.status, `Meter status failed (${response.status})`);
+  return await response.json();
+}
+
+export async function stopMeter(id: string): Promise<void> {
+  await fetch(`/api/measurements/meter/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}

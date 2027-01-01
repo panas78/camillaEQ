@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, onDestroy } from 'svelte';
   import { getDspInstance, updateConfig } from '../state/dspStore';
   import { pipelineConfigToCamillaDSP, type PipelineConfig } from '../lib/pipelineConfigMapping';
   import { initializeFromConfig } from '../state/eqStore';
@@ -9,7 +9,8 @@
   import { computeAutoPreampGain } from '../dsp/autoPreamp';
   import {
     listMeasurements, getMeasurement, getDemoMeasurement, deleteMeasurement, fitRoom, averageMeasurements,
-    listInputs, startCapture, getCaptureJob, levelCheck, type MicInput, type LevelCheckResult,
+    listInputs, startCapture, getCaptureJob, levelCheck, startMeter, getMeter, stopMeter,
+    type MicInput, type LevelCheckResult, type MeterSnapshot,
     listMics, uploadMicCal, deleteMic, putConfig, getConfig,
     type MeasurementMeta, type MeasurementCurve, type MicCalSummary,
     type RoomBand, type FitResponse, type FitPreviewPoint,
@@ -59,6 +60,75 @@
   let checkingLevels = false;
   let levelResult: LevelCheckResult | null = null;
   let levelError: string | null = null;
+  let meter: MeterSnapshot | null = null;
+  let meterRunning = false;
+  let meterTimer: ReturnType<typeof setInterval> | null = null;
+  let meterLevel = -120;
+  let meterPeakHold = -120;
+  let meterOut = -120;
+  let meterError: string | null = null;
+
+  const METER_FLOOR = -60;
+  const METER_TOP = 0;
+
+  // dBFS → % of the bar height (clamped to 0..100)
+  function meterPct(db: number): number {
+    const clamped = Math.max(METER_FLOOR, Math.min(METER_TOP, db));
+    return ((clamped - METER_FLOOR) / (METER_TOP - METER_FLOOR)) * 100;
+  }
+
+  async function toggleMeter() {
+    if (meterRunning) {
+      await stopMeterSession();
+      return;
+    }
+    meterError = null;
+    if (!captureDevice) {
+      meterError = 'No capture device selected — plug in the measurement microphone and refresh.';
+      return;
+    }
+    try {
+      const snap = await startMeter({ device: captureDevice, durationSec: 15, playNoise: true });
+      meter = snap;
+      meterRunning = true;
+      meterLevel = -120;
+      meterPeakHold = -120;
+      meterOut = snap.outRmsDb !== undefined ? snap.outRmsDb : -120;
+      meterTimer = setInterval(pollMeter, 150);
+    } catch (err) {
+      meterError = err instanceof Error ? err.message : 'Meter failed';
+    }
+  }
+
+  async function pollMeter() {
+    if (!meter) return;
+    try {
+      const snap = await getMeter(meter.id);
+      meter = snap;
+      const lv = snap.levelsDb;
+      if (lv.length > 0) {
+        const latest = lv[lv.length - 1];
+        // Smooth downward movement a little so the bar does not flicker
+        meterLevel = latest;
+        meterPeakHold = Math.max(meterPeakHold - 0.6, snap.peakDb);
+        if (snap.outRmsDb !== undefined) meterOut = snap.outRmsDb;
+      }
+      if (snap.state !== 'running') {
+        await stopMeterSession();
+      }
+    } catch (err) {
+      meterError = err instanceof Error ? err.message : 'Meter poll failed';
+      await stopMeterSession();
+    }
+  }
+
+  async function stopMeterSession() {
+    if (meterTimer) { clearInterval(meterTimer); meterTimer = null; }
+    meterRunning = false;
+    if (meter) {
+      try { await stopMeter(meter.id); } catch { /* session may already be done */ }
+    }
+  }
 
   const F_MIN = 20;
   const F_MAX = 20000;
@@ -71,6 +141,10 @@
     refreshLists();
     loadInputs();
     loadDemo();
+  });
+
+  onDestroy(() => {
+    if (meterTimer) clearInterval(meterTimer);
   });
 
   async function loadInputs() {
@@ -535,6 +609,41 @@
           </button>
         </div>
 
+        <div class="row">
+          <button class="btn" on:click={toggleMeter} disabled={capturing || inputs.length === 0}
+                  title="Live input level bars while pink noise plays">
+            {meterRunning ? 'Stop meter' : 'Level meter (SPL bars)'}
+          </button>
+        </div>
+        {#if meterError}<div class="banner err small">{meterError}</div>{/if}
+
+        {#if meter}
+          <div class="vu-wrap">
+            <div class="vu">
+              <div class="vu-label">OUT</div>
+              <div class="vu-bar-area">
+                <div class="vu-bar out" style="height: {meterPct(meterOut)}%"></div>
+              </div>
+              <div class="vu-value">{meterOut <= METER_FLOOR ? '−∞' : meterOut.toFixed(1)}</div>
+              <div class="vu-unit">dBFS</div>
+            </div>
+            <div class="vu">
+              <div class="vu-label">IN</div>
+              <div class="vu-bar-area">
+                <div class="vu-bar in" class:hot={meterLevel > -3} style="height: {meterPct(meterLevel)}%"></div>
+                <div class="vu-peak" style="bottom: {meterPct(meterPeakHold)}%"></div>
+              </div>
+              <div class="vu-value" class:hot={meterLevel > -3}>
+                {meterLevel <= METER_FLOOR ? '−∞' : meterLevel.toFixed(1)}
+              </div>
+              <div class="vu-unit">dBFS</div>
+            </div>
+            <div class="vu-scale">
+              <span>0</span><span>−10</span><span>−20</span><span>−30</span><span>−40</span><span>−50</span><span>−60</span>
+            </div>
+          </div>
+        {/if}
+
         {#if levelError}<div class="banner err small">{levelError}</div>{/if}
         {#if levelResult}
           <div class="banner level {levelResult.verdict}">
@@ -971,6 +1080,75 @@
   .banner.level.quiet { background: rgba(240, 168, 0, 0.14); color: #ffd88a; }
   .banner.level.clipping { background: rgba(255, 90, 80, 0.16); color: #ffb4ae; }
   .banner.level .advice { color: var(--ui-text-muted); font-size: 11px; margin-top: 2px; }
+
+  .vu-wrap {
+    display: flex;
+    gap: 10px;
+    align-items: stretch;
+    margin-top: 8px;
+    padding: 8px;
+    background: var(--ui-bg);
+    border: 1px solid var(--ui-border);
+    border-radius: 6px;
+  }
+  .vu {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    flex: 1;
+    min-width: 46px;
+  }
+  .vu-label {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: var(--ui-text-muted);
+    margin-bottom: 4px;
+  }
+  .vu-bar-area {
+    position: relative;
+    width: 18px;
+    height: 150px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--ui-border);
+    border-radius: 3px;
+    overflow: hidden;
+  }
+  .vu-bar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    transition: height 90ms linear;
+    background: linear-gradient(to top, #3ddc97 0%, #3ddc97 70%, #f0c000 85%, #ff5c50 100%);
+  }
+  .vu-bar.out { background: #8ea3b8; }
+  .vu-bar.in.hot { background: #ff5c50; }
+  .vu-peak {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 2px;
+    background: #ff5c50;
+    transition: bottom 90ms linear;
+  }
+  .vu-value {
+    margin-top: 4px;
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    color: var(--ui-text);
+  }
+  .vu-value.hot { color: #ff8a80; font-weight: 700; }
+  .vu-unit { font-size: 9px; color: var(--ui-text-dim); }
+  .vu-scale {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    font-size: 8px;
+    color: var(--ui-text-dim);
+    padding-top: 18px;
+    padding-bottom: 16px;
+  }
   .bands {
     width: 100%;
     border-collapse: collapse;

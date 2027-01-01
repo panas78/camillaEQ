@@ -8,6 +8,7 @@
  */
 
 import { spawn } from 'child_process';
+import { randomUUID } from 'crypto';
 import { promises as fs } from 'fs';
 import { join } from 'path';
 import { getConfigDir } from '../configPaths.js';
@@ -357,4 +358,152 @@ export async function capture(opts: CaptureOptions): Promise<CaptureResult> {
     sampleRate: last!.sampleRate,
     sweep: last!.sweep,
   };
+}
+
+
+// ---------------------------------------------------------------------------
+// Live level meter (SPL bars): arecord streamed to stdout, RMS per 50 ms
+// ---------------------------------------------------------------------------
+
+export interface MeterSnapshot {
+  id: string;
+  device: string;
+  state: 'running' | 'done' | 'error';
+  error?: string;
+  /** RMS dBFS per 50 ms block, oldest first (capped to the last 120) */
+  levelsDb: number[];
+  peakDb: number;
+  rmsDb: number;
+  /** RMS of the pink noise played, when playNoise was on */
+  outRmsDb?: number;
+  startedAt: string;
+  durationSec: number;
+}
+
+const meterSessions = new Map<string, MeterSnapshot>();
+const meterChildren = new Map<string, { rec: ReturnType<typeof spawn>; play?: ReturnType<typeof spawn> }>();
+
+/** Start a live meter session; the client polls getMeter(). */
+export async function startLevelMeter(opts: {
+  device: string;
+  durationSec?: number;
+  playNoise?: boolean;
+  sampleRate?: number;
+}): Promise<MeterSnapshot> {
+  const sampleRate = opts.sampleRate ?? 48000;
+  const durationSec = Math.max(1, Math.min(60, Math.round(opts.durationSec ?? 15)));
+  const playNoise = opts.playNoise !== false;
+
+  const id = randomUUID();
+  const snap: MeterSnapshot = {
+    id,
+    device: opts.device,
+    state: 'running',
+    levelsDb: [],
+    peakDb: -120,
+    rmsDb: -120,
+    startedAt: new Date().toISOString(),
+    durationSec,
+  };
+  meterSessions.set(id, snap);
+
+  // Drop sessions older than a couple of minutes so the map cannot grow forever
+  if (meterSessions.size > 8) {
+    const oldest = [...meterSessions.values()].sort((a, b) => a.startedAt.localeCompare(b.startedAt))[0];
+    meterSessions.delete(oldest.id);
+  }
+
+  const rec = spawn(ARECORD(), [
+    '-D', opts.device, '-c1', `-r${sampleRate}`, '-f', 'S24_3LE',
+    '-t', 'raw', '-d', String(durationSec), '-',
+  ], { env: process.env });
+  meterChildren.set(id, { rec });
+
+  let recErr = '';
+  rec.stderr?.on('data', (d) => (recErr += String(d)));
+
+  // Incremental 24-bit decode: keep a byte remainder between chunks
+  let remainder = Buffer.alloc(0);
+  const blockSamples = Math.round(sampleRate * 0.05); // 50 ms
+  let block: number[] = [];
+  let sumSq = 0;
+  let totalN = 0;
+
+  const pushBlock = () => {
+    if (block.length === 0) return;
+    let s = 0;
+    for (const v of block) s += v * v;
+    const rms = 10 * Math.log10(Math.max(s / block.length, 1e-24));
+    snap.levelsDb.push(Math.round(rms * 10) / 10);
+    if (snap.levelsDb.length > 120) snap.levelsDb.shift();
+    block = [];
+  };
+
+  rec.stdout?.on('data', (chunk: Buffer) => {
+    const buf = Buffer.concat([remainder, chunk]);
+    const usable = buf.length - (buf.length % 3);
+    remainder = buf.subarray(usable);
+    for (let i = 0; i < usable; i += 3) {
+      let v = buf[i] | (buf[i + 1] << 8) | (buf[i + 2] << 16);
+      if (v & 0x800000) v |= ~0xffffff;
+      const f = v / 8388608;
+      block.push(f);
+      sumSq += f * f;
+      totalN++;
+      const pk = 20 * Math.log10(Math.max(Math.abs(f), 1e-12));
+      if (pk > snap.peakDb) snap.peakDb = Math.round(pk * 10) / 10;
+      if (block.length >= blockSamples) pushBlock();
+    }
+    if (totalN > 0) {
+      snap.rmsDb = Math.round(10 * Math.log10(Math.max(sumSq / totalN, 1e-24)) * 10) / 10;
+    }
+  });
+
+  rec.on('error', (err: Error) => {
+    snap.state = 'error';
+    snap.error = String(err.message || err);
+  });
+  rec.on('close', (code: number | null) => {
+    pushBlock();
+    if (snap.state !== 'error') {
+      snap.state = code === 0 || code === null ? 'done' : 'error';
+      if (snap.state === 'error') snap.error = recErr.trim().slice(0, 300) || `arecord exit ${code}`;
+    }
+    const kids = meterChildren.get(id);
+    try { kids?.play?.kill('SIGTERM'); } catch { /* ignore */ }
+    meterChildren.delete(id);
+  });
+
+  if (playNoise) {
+    const noise = generatePinkNoise({ durationSec, sampleRate, peakAmplitude: 0.5 });
+    const tmpDir = join(getConfigDir(), 'tmp');
+    await fs.mkdir(tmpDir, { recursive: true });
+    const wavPath = join(tmpDir, `meter-${id}.wav`);
+    await fs.writeFile(wavPath, encodeWav48k24Mono(noise, sampleRate));
+    snap.outRmsDb = Math.round(rmsDb(noise) * 10) / 10;
+
+    // Give the mic a moment to start before the noise
+    await new Promise((r) => setTimeout(r, 300));
+    const play = spawn(PAPLAY(), [wavPath], {
+      env: { ...process.env, PULSE_SERVER: process.env.PULSE_SERVER || 'unix:/run/pulse/native' },
+    });
+    const kids = meterChildren.get(id);
+    if (kids) kids.play = play;
+    play.on('close', () => { fs.unlink(wavPath).catch(() => {}); });
+    play.on('error', () => { fs.unlink(wavPath).catch(() => {}); });
+  }
+
+  return snap;
+}
+
+export function getMeter(id: string): MeterSnapshot | undefined {
+  return meterSessions.get(id);
+}
+
+export function stopMeter(id: string): void {
+  const kids = meterChildren.get(id);
+  try { kids?.rec.kill('SIGTERM'); } catch { /* ignore */ }
+  try { kids?.play?.kill('SIGTERM'); } catch { /* ignore */ }
+  const snap = meterSessions.get(id);
+  if (snap && snap.state === 'running') snap.state = 'done';
 }

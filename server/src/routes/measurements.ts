@@ -6,7 +6,7 @@ import { sumResponseDb, type RoomBand } from '../dsp/response.js';
 import { logGrid, type MeasurementV1, type MeasurementPoint } from '../dsp/measurementSchema.js';
 import { averageMmM, AverageError } from '../dsp/averageMmm.js';
 import { AppError, ErrorCode } from '../types/errors.js';
-import { listInputs, capture, levelCheck, type CaptureOptions } from '../services/roomMeasure.js';
+import { listInputs, capture, levelCheck, startLevelMeter, getMeter, stopMeter, type CaptureOptions } from '../services/roomMeasure.js';
 import { applyMicCalibration } from '../dsp/magnitude.js';
 import { parseMicCal } from '../dsp/calFile.js';
 
@@ -230,6 +230,47 @@ export function registerMeasurementsRoutes(app: FastifyInstance): void {
     }
 
     return levelCheck({ device: body.device, ...(sensFactorDb !== undefined ? { sensFactorDb } : {}) });
+  });
+
+  // Live level meter (SPL bars): start / poll / stop
+  app.post('/api/measurements/meter', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['device'],
+        properties: {
+          device: { type: 'string' },
+          durationSec: { type: 'integer', minimum: 1, maximum: 60 },
+          playNoise: { type: 'boolean' },
+        },
+        additionalProperties: false,
+      },
+    },
+  }, async (request, reply) => {
+    const body = request.body as { device: string; durationSec?: number; playNoise?: boolean };
+    const inputs = await listInputs();
+    if (!inputs.some((i) => i.device === body.device)) {
+      throw new AppError(ErrorCode.ERR_BAD_REQUEST, `unknown capture device: ${body.device}`, 400);
+    }
+    const snap = await startLevelMeter({
+      device: body.device,
+      durationSec: body.durationSec ?? 15,
+      playNoise: body.playNoise !== false,
+    });
+    return reply.status(201).send(snap);
+  });
+
+  app.get('/api/measurements/meter/:id', async (request) => {
+    const { id } = request.params as { id: string };
+    const snap = getMeter(id);
+    if (!snap) throw new AppError(ErrorCode.ERR_NOT_FOUND, `meter session not found: ${id}`, 404);
+    return snap;
+  });
+
+  app.delete('/api/measurements/meter/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    stopMeter(id);
+    return reply.status(204).send();
   });
 
   // Start a real measurement: play the sweep + record the mic, asynchronously
