@@ -612,37 +612,36 @@
         <div class="row">
           <button class="btn" on:click={toggleMeter} disabled={capturing || inputs.length === 0}
                   title="Live input level bars while pink noise plays">
-            {meterRunning ? 'Stop meter' : 'Level meter (SPL bars)'}
+            {meterRunning ? 'Stop meter' : 'Start meter'}
           </button>
+          <span class="hint meter-state">{meterRunning ? 'metering…' : 'idle'}</span>
         </div>
         {#if meterError}<div class="banner err small">{meterError}</div>{/if}
 
-        {#if meter}
-          <div class="vu-wrap">
-            <div class="vu">
-              <div class="vu-label">OUT</div>
-              <div class="vu-bar-area">
-                <div class="vu-bar out" style="height: {meterPct(meterOut)}%"></div>
-              </div>
-              <div class="vu-value">{meterOut <= METER_FLOOR ? '−∞' : meterOut.toFixed(1)}</div>
-              <div class="vu-unit">dBFS</div>
+        <div class="vu-wrap" class:idle={!meterRunning}>
+          <div class="vu">
+            <div class="vu-label">OUT</div>
+            <div class="vu-bar-area">
+              <div class="vu-bar out" style="height: {meterPct(meterOut)}%"></div>
             </div>
-            <div class="vu">
-              <div class="vu-label">IN</div>
-              <div class="vu-bar-area">
-                <div class="vu-bar in" class:hot={meterLevel > -3} style="height: {meterPct(meterLevel)}%"></div>
-                <div class="vu-peak" style="bottom: {meterPct(meterPeakHold)}%"></div>
-              </div>
-              <div class="vu-value" class:hot={meterLevel > -3}>
-                {meterLevel <= METER_FLOOR ? '−∞' : meterLevel.toFixed(1)}
-              </div>
-              <div class="vu-unit">dBFS</div>
-            </div>
-            <div class="vu-scale">
-              <span>0</span><span>−10</span><span>−20</span><span>−30</span><span>−40</span><span>−50</span><span>−60</span>
-            </div>
+            <div class="vu-value">{meterOut <= METER_FLOOR ? '−∞' : meterOut.toFixed(1)}</div>
+            <div class="vu-unit">dBFS</div>
           </div>
-        {/if}
+          <div class="vu">
+            <div class="vu-label">IN</div>
+            <div class="vu-bar-area">
+              <div class="vu-bar in" class:hot={meterLevel > -3} style="height: {meterPct(meterLevel)}%"></div>
+              <div class="vu-peak" style="bottom: {meterPct(meterPeakHold)}%"></div>
+            </div>
+            <div class="vu-value" class:hot={meterLevel > -3}>
+              {meterLevel <= METER_FLOOR ? '−∞' : meterLevel.toFixed(1)}
+            </div>
+            <div class="vu-unit">dBFS</div>
+          </div>
+          <div class="vu-scale">
+            <span>0</span><span>−10</span><span>−20</span><span>−30</span><span>−40</span><span>−50</span><span>−60</span>
+          </div>
+        </div>
 
         {#if levelError}<div class="banner err small">{levelError}</div>{/if}
         {#if levelResult}
@@ -1081,6 +1080,8 @@
   .banner.level.clipping { background: rgba(255, 90, 80, 0.16); color: #ffb4ae; }
   .banner.level .advice { color: var(--ui-text-muted); font-size: 11px; margin-top: 2px; }
 
+  .meter-state { margin: 0; }
+  .vu-wrap.idle { opacity: 0.45; }
   .vu-wrap {
     display: flex;
     gap: 10px;
