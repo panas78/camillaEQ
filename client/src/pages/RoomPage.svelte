@@ -322,7 +322,10 @@
   }
 
   $: measuredPoints = curve ? curve.points.map((p) => ({ freq: p.freq, db: p.db })) : [];
-  $: targetPath = curvePath(targetPoints(currentTargetOptions()));
+  // Svelte only re-runs a reactive statement when a variable it names changes,
+  // not when a function it calls reads those variables — list them explicitly.
+  $: targetOptions = (targetPreset, savedTargets, customTarget, currentTargetOptions());
+  $: targetPath = curvePath(targetPoints(targetOptions));
   $: gridFreqs = [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000];
   $: gridDbs = [-24, -18, -12, -6, 0, 6, 12, 18, 24];
 
