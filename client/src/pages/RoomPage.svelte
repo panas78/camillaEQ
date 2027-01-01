@@ -28,6 +28,7 @@
   let curve: MeasurementCurve | null = null;
   let fit: FitResponse | null = null;
   let targetPreset: TargetPresetId | string = 'flat';
+  let fitMode: 'balanced' | 'notchOnly' | 'gentle' = 'balanced';
   let customTarget: TargetOptions = { tiltDbPerOct: 0.8, bassShelfDb: 3, bassShelfFreq: 100, trebleShelfDb: -1.5, trebleShelfFreq: 8000 };
   let savedTargets: SavedRoomTarget[] = [];
   let targetName = '';
@@ -147,6 +148,7 @@
       fit = await fitRoom({
         measurementId: curve.id,
         target: currentTargetPayload(),
+        constraints: { mode: fitMode },
       });
       notice = `Fitted ${fit.bands.length} band${fit.bands.length === 1 ? '' : 's'} ` +
         `(residual RMS ${fit.rmsResidualDb.toFixed(2)} dB, max ${fit.maxResidualDb.toFixed(2)} dB).`;
@@ -468,12 +470,28 @@
             {/each}
           </ul>
         {/if}
+        <label class="field">
+          <span>Correction mode</span>
+          <select bind:value={fitMode}>
+            <option value="balanced">Balanced — cut peaks, modest boosts</option>
+            <option value="notchOnly">Notch only — cuts, never boost</option>
+            <option value="gentle">Gentle — fewer, smaller bands</option>
+          </select>
+        </label>
         <div class="row">
           <button class="btn primary" on:click={runFit} disabled={!curve || fitting}>
             {fitting ? 'Fitting…' : 'Fit correction'}
           </button>
         </div>
-        <p class="hint">Range 20–300 Hz · up to 10 bands · boost ≤ +6 dB · cut ≤ −12 dB · narrow nulls left alone.</p>
+        <p class="hint">
+          {#if fitMode === 'notchOnly'}
+            Cuts only · up to 10 bands · cut ≤ −12 dB · narrow nulls left alone.
+          {:else if fitMode === 'gentle'}
+            Up to 6 bands · boost ≤ +3 dB · cut ≤ −8 dB · tolerance 1 dB.
+          {:else}
+            Range 20–300 Hz · up to 10 bands · boost ≤ +6 dB · cut ≤ −12 dB · narrow nulls left alone.
+          {/if}
+        </p>
 
         {#if fit}
           <h3>Result</h3>

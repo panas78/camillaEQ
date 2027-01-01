@@ -1,6 +1,6 @@
 import { FastifyInstance } from 'fastify';
 import { MeasurementsLibrary } from '../services/measurementsLibrary.js';
-import { fitRoomCorrection, DEFAULT_FIT_CONSTRAINTS, type FitConstraints } from '../dsp/roomFilterFit.js';
+import { fitRoomCorrection, DEFAULT_FIT_CONSTRAINTS, FIT_MODE_PRESETS, type FitConstraints } from '../dsp/roomFilterFit.js';
 import { targetDb, TARGET_PRESETS, type TargetOptions, type TargetPreset } from '../dsp/targetCurve.js';
 import { sumResponseDb, type RoomBand } from '../dsp/response.js';
 import { logGrid, type MeasurementV1, type MeasurementPoint } from '../dsp/measurementSchema.js';
@@ -116,10 +116,12 @@ export function registerMeasurementsRoutes(app: FastifyInstance): void {
       target = rawTarget && typeof rawTarget === 'object' ? rawTarget : {};
     }
 
-    const constraints = { ...DEFAULT_FIT_CONSTRAINTS, ...(body.constraints ?? {}) };
+    const rawConstraints = body.constraints ?? {};
+    const modePreset = rawConstraints.mode ? FIT_MODE_PRESETS[rawConstraints.mode] ?? {} : {};
+    const constraints = { ...DEFAULT_FIT_CONSTRAINTS, ...modePreset, ...rawConstraints };
     const existingBands = Array.isArray(body.existingBands) ? body.existingBands : [];
 
-    const result = fitRoomCorrection({ measured, target, existingBands, constraints });
+    const result = fitRoomCorrection({ measured, target, existingBands, constraints: rawConstraints });
 
     // Predicted curve after applying the fitted bands (for the UI preview)
     const preview = logGrid(20, 20000, 24).map((f) => ({

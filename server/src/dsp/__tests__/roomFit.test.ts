@@ -207,3 +207,60 @@ describe('fitRoomCorrection', () => {
     expect(a.bands).toEqual(b.bands);
   });
 });
+
+describe('refinement algorithms and modes', () => {
+  const room: RoomBand[] = [
+    { type: 'Peaking', freqHz: 45, gainDb: 9, q: 5 },
+    { type: 'Peaking', freqHz: 72, gainDb: -6, q: 4 },
+    { type: 'Peaking', freqHz: 110, gainDb: 8, q: 6 },
+    { type: 'Peaking', freqHz: 160, gainDb: 4, q: 3 },
+    { type: 'Peaking', freqHz: 240, gainDb: -5, q: 4 },
+  ];
+
+  it('Levenberg–Marquardt fits tighter than coordinate descent', () => {
+    const measured = syntheticRoom(room);
+    const lm = fitRoomCorrection({ measured, target: {}, constraints: { algorithm: 'lm' } });
+    const cd = fitRoomCorrection({ measured, target: {}, constraints: { algorithm: 'coordinate' } });
+
+    expect(lm.rmsResidualDb).toBeLessThan(cd.rmsResidualDb);
+    expect(lm.rmsResidualDb).toBeLessThan(0.5);
+    expect(lm.bands.length).toBeLessThanOrEqual(10);
+  });
+
+  it('notch-only mode never boosts and still cuts the peaks', () => {
+    const measured = syntheticRoom(room);
+    const res = fitRoomCorrection({ measured, target: {}, constraints: { mode: 'notchOnly' } });
+
+    expect(res.bands.length).toBeGreaterThan(0);
+    expect(res.bands.every((b) => b.gainDb <= 0)).toBe(true);
+
+    // The two boomy modes (45 Hz +9, 110 Hz +8) must be cut
+    const near45 = res.bands.filter((b) => Math.abs(b.freqHz - 45) < 15);
+    const near110 = res.bands.filter((b) => Math.abs(b.freqHz - 110) < 20);
+    expect(near45.length + near110.length).toBeGreaterThan(0);
+    expect(near45.every((b) => b.gainDb < 0)).toBe(true);
+  });
+
+  it('gentle mode respects its smaller caps and band budget', () => {
+    const measured = syntheticRoom(room);
+    const res = fitRoomCorrection({ measured, target: {}, constraints: { mode: 'gentle' } });
+
+    expect(res.bands.length).toBeLessThanOrEqual(6);
+    for (const b of res.bands) {
+      expect(b.gainDb).toBeLessThanOrEqual(3 + 1e-9);
+      expect(b.gainDb).toBeGreaterThanOrEqual(-8 - 1e-9);
+    }
+  });
+
+  it('explicit constraints override the mode preset', () => {
+    const measured = syntheticRoom(room);
+    const res = fitRoomCorrection({
+      measured,
+      target: {},
+      constraints: { mode: 'notchOnly', maxBoostDb: 2 },
+    });
+    // Notch-only caps boosts at 0; an explicit maxBoostDb wins
+    expect(res.bands.some((b) => b.gainDb > 0)).toBe(true);
+    expect(res.bands.every((b) => b.gainDb <= 2 + 1e-9)).toBe(true);
+  });
+});

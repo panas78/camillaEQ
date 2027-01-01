@@ -20,6 +20,7 @@
 import { bandResponseDb, type RoomBand, type RoomBandType } from './response.js';
 import { logGrid } from './measurementSchema.js';
 import { targetDb, type TargetOptions } from './targetCurve.js';
+import { refineBandsLM } from './roomFilterLM.js';
 
 export interface FitConstraints {
   fMin?: number;      // Hz, default 20
@@ -34,9 +35,25 @@ export interface FitConstraints {
   /** Boost dips narrower than this (octaves) is suppressed (null protection). Default 1/6 oct. */
   minBoostWidthOct?: number;
   sampleRate?: number;
+  /** Refinement algorithm. 'lm' (default) = Levenberg–Marquardt, 'coordinate' = stepwise. */
+  algorithm?: 'lm' | 'coordinate';
+  /** Constraint preset; explicit fields above override the preset. */
+  mode?: FitMode;
 }
 
-export const DEFAULT_FIT_CONSTRAINTS: Required<FitConstraints> = {
+export type FitMode = 'balanced' | 'notchOnly' | 'gentle';
+
+/** Ready-made correction styles offered in the UI. */
+export const FIT_MODE_PRESETS: Record<FitMode, Partial<FitConstraints>> = {
+  // Default: cut peaks, allow modest boosts where the dip is wide enough
+  balanced: {},
+  // Cuts only — never boost. The safe option in an untreated room.
+  notchOnly: { maxBoostDb: 0, qMin: 0.8 },
+  // Fewer, smaller corrections with a coarser tolerance
+  gentle: { maxBoostDb: 3, maxCutDb: 8, maxBands: 6, toleranceDb: 1 },
+};
+
+export const DEFAULT_FIT_CONSTRAINTS: Required<Omit<FitConstraints, 'mode'>> = {
   fMin: 20,
   fMax: 300,
   maxBands: 10,
@@ -47,6 +64,7 @@ export const DEFAULT_FIT_CONSTRAINTS: Required<FitConstraints> = {
   toleranceDb: 0.75,
   minBoostWidthOct: 1 / 6,
   sampleRate: 48000,
+  algorithm: 'lm',
 };
 
 export interface MeasuredCurve {
@@ -127,7 +145,15 @@ function halfHeightBounds(grid: number[], dev: number[], peakIdx: number): { lo:
 }
 
 export function fitRoomCorrection(input: FitInput): FitResult {
-  const c = { ...DEFAULT_FIT_CONSTRAINTS, ...(input.constraints ?? {}) };
+  const rawConstraints = input.constraints ?? {};
+  const modePreset = rawConstraints.mode ? FIT_MODE_PRESETS[rawConstraints.mode] ?? {} : {};
+  const c = {
+    ...DEFAULT_FIT_CONSTRAINTS,
+    ...modePreset,
+    ...rawConstraints,
+    // 'mode' is a selector, not a numeric constraint — keep the resolved algorithm
+    algorithm: rawConstraints.algorithm ?? DEFAULT_FIT_CONSTRAINTS.algorithm,
+  };
   const sampleRate = c.sampleRate;
   const existing = input.existingBands ?? [];
   const targetFn = typeof input.target === 'function'
@@ -146,7 +172,7 @@ export function fitRoomCorrection(input: FitInput): FitResult {
     (f, i) => targetAt[i] - measuredAt[i] - bandsDb(f, existing, sampleRate)
   );
 
-  const fitted: RoomBand[] = [];
+  let fitted: RoomBand[] = [];
 
   // Null protection: a narrow dip must never be boosted — the correct move is
   // to leave it alone. Mask the whole half-height region of any dip narrower
@@ -165,6 +191,12 @@ export function fitRoomCorrection(input: FitInput): FitResult {
     for (let j = i; j >= 0 && need[j] > c.toleranceDb; j--) needNarrow[j] = true;
     for (let j = i; j < grid.length && need[j] > c.toleranceDb; j++) needNarrow[j] = true;
   }
+  if (c.maxBoostDb <= 0) {
+    // Notch-only: nothing to gain from boosting — mask every dip region
+    for (let i = 0; i < grid.length; i++) {
+      if (need[i] > 0) needNarrow[i] = true;
+    }
+  }
   for (let i = 0; i < grid.length; i++) {
     if (needNarrow[i]) weights[i] = 0;
   }
@@ -177,6 +209,7 @@ export function fitRoomCorrection(input: FitInput): FitResult {
     for (let i = 0; i < grid.length; i++) {
       if (needNarrow[i]) continue; // uncorrectable: leave the null alone
       const r = need[i] - bandsDb(grid[i], fitted, sampleRate);
+      if (c.maxBoostDb <= 0 && r > 0) continue; // notch-only: no boosts
       const a = Math.abs(r);
       if (a > worstAbs) {
         worstAbs = a;
@@ -227,6 +260,21 @@ export function fitRoomCorrection(input: FitInput): FitResult {
     return sum;
   };
 
+  if (c.algorithm === 'lm') {
+    fitted = refineBandsLM(fitted, {
+      grid,
+      need,
+      weights,
+      fMin: c.fMin,
+      fMax: c.fMax,
+      maxBoostDb: c.maxBoostDb,
+      maxCutDb: c.maxCutDb,
+      qMin: c.qMin,
+      qMax: c.qMax,
+      sampleRate,
+      noBoost: needNarrow,
+    });
+  } else {
   const steps = [
     [1.06, 0.5, 1.1],
     [1.03, 0.25, 1.05],
@@ -269,6 +317,7 @@ export function fitRoomCorrection(input: FitInput): FitResult {
       }
       if (!improved) break;
     }
+  }
   }
 
   // Drop negligible bands and round for the UI/preset format
