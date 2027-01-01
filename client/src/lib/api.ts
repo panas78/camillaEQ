@@ -321,3 +321,130 @@ export async function addAutoEqPreset(entry: AutoEqEntry): Promise<{
   }
   return await response.json();
 }
+
+// ---------------------------------------------------------------------------
+// Room correction: measurements, fit, microphone calibration files
+// ---------------------------------------------------------------------------
+
+export interface MeasurementPoint {
+  freq: number;
+  db: number;
+}
+
+export interface MeasurementCurve {
+  schemaVersion: number;
+  id: string;
+  name: string;
+  createdAt?: string;
+  channel?: string;
+  points: MeasurementPoint[];
+}
+
+export interface MeasurementMeta {
+  id: string;
+  name: string;
+  createdAt: string;
+  channel: string;
+  points: number;
+}
+
+export interface RoomBand {
+  type: 'Peaking' | 'LowShelf' | 'HighShelf';
+  freqHz: number;
+  gainDb: number;
+  q: number;
+}
+
+export interface FitPreviewPoint {
+  freq: number;
+  measuredDb: number;
+  targetDb: number;
+  predictedDb: number;
+}
+
+export interface FitResponse {
+  bands: RoomBand[];
+  rmsResidualDb: number;
+  maxResidualDb: number;
+  preview: FitPreviewPoint[];
+}
+
+export interface MicCalSummary {
+  serial: string;
+  sensFactorDb?: number;
+  points: number;
+  uploadedAt: string;
+}
+
+function errorMessage(body: any, fallback: string): string {
+  if (body?.error?.message) return body.error.message;
+  if (typeof body?.error === 'string') return body.error;
+  if (typeof body?.message === 'string') return body.message;
+  return fallback;
+}
+
+export async function listMeasurements(): Promise<MeasurementMeta[]> {
+  const response = await fetch('/api/measurements');
+  if (!response.ok) throw new ApiError(response.status, `Failed to list measurements (${response.status})`);
+  return await response.json();
+}
+
+export async function getMeasurement(id: string): Promise<MeasurementCurve> {
+  const response = await fetch(`/api/measurements/${encodeURIComponent(id)}`);
+  if (!response.ok) throw new ApiError(response.status, `Failed to load measurement (${response.status})`);
+  return await response.json();
+}
+
+export async function getDemoMeasurement(): Promise<MeasurementCurve> {
+  const response = await fetch('/api/measurements/demo');
+  if (!response.ok) throw new ApiError(response.status, `Failed to load demo measurement (${response.status})`);
+  return await response.json();
+}
+
+export async function deleteMeasurement(id: string): Promise<void> {
+  const response = await fetch(`/api/measurements/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  if (!response.ok) throw new ApiError(response.status, `Failed to delete measurement (${response.status})`);
+}
+
+export async function fitRoom(params: {
+  measurementId?: string;
+  points?: MeasurementPoint[];
+  target?: Record<string, unknown>;
+  constraints?: Record<string, unknown>;
+  existingBands?: RoomBand[];
+}): Promise<FitResponse> {
+  const response = await fetch('/api/measurements/fit', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const body = await response.json().catch(() => null);
+  if (!response.ok || body?.error) {
+    throw new ApiError(response.status, errorMessage(body, `Fit failed (${response.status})`));
+  }
+  return body as FitResponse;
+}
+
+export async function listMics(): Promise<MicCalSummary[]> {
+  const response = await fetch('/api/mics');
+  if (!response.ok) throw new ApiError(response.status, `Failed to list calibration files (${response.status})`);
+  return await response.json();
+}
+
+export async function uploadMicCal(text: string, serial?: string): Promise<MicCalSummary> {
+  const response = await fetch('/api/mics', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text, ...(serial ? { serial } : {}) }),
+  });
+  const body = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new ApiError(response.status, errorMessage(body, `Upload failed (${response.status})`));
+  }
+  return body as MicCalSummary;
+}
+
+export async function deleteMic(serial: string): Promise<void> {
+  const response = await fetch(`/api/mics/${encodeURIComponent(serial)}`, { method: 'DELETE' });
+  if (!response.ok) throw new ApiError(response.status, `Failed to delete calibration (${response.status})`);
+}

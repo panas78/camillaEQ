@@ -8,6 +8,7 @@
   import EqPage from './pages/EqPage.svelte';
   import PresetsPage from './pages/PresetsPage.svelte';
   import PipelinePage from './pages/PipelinePage.svelte';
+  import RoomPage from './pages/RoomPage.svelte';
   import './styles/theme.css';
 
   let currentRoute: string;
@@ -31,6 +32,8 @@
       <PresetsPage />
     {:else if currentRoute === '/pipeline'}
       <PipelinePage />
+    {:else if currentRoute === '/room'}
+      <RoomPage />
     {/if}
   </main>
 </div>

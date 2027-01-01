@@ -1,0 +1,590 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { getDspInstance, updateConfig } from '../state/dspStore';
+  import { pipelineConfigToCamillaDSP, type PipelineConfig } from '../lib/pipelineConfigMapping';
+  import { initializeFromConfig } from '../state/eqStore';
+  import { clearDisabledFilters } from '../lib/disabledFiltersOverlay';
+  import { setLoadedPreset } from '../state/presetStore';
+  import { router } from '../lib/router';
+  import { computeAutoPreampGain } from '../dsp/autoPreamp';
+  import {
+    listMeasurements, getMeasurement, getDemoMeasurement, deleteMeasurement, fitRoom,
+    listMics, uploadMicCal, deleteMic, putConfig, getConfig,
+    type MeasurementMeta, type MeasurementCurve, type MicCalSummary,
+    type RoomBand, type FitResponse, type FitPreviewPoint,
+  } from '../lib/api';
+
+  // ----- state -----
+  let measurements: MeasurementMeta[] = [];
+  let mics: MicCalSummary[] = [];
+  let selectedId: string | null = null;
+  let curve: MeasurementCurve | null = null;
+  let fit: FitResponse | null = null;
+  let targetPreset: 'flat' | 'harman' | 'warm' = 'flat';
+  let loading = false;
+  let fitting = false;
+  let applying = false;
+  let error: string | null = null;
+  let notice: string | null = null;
+  let calError: string | null = null;
+  let calNotice: string | null = null;
+  let calInput: HTMLInputElement;
+
+  const F_MIN = 20;
+  const F_MAX = 20000;
+  const DB_MIN = -24;
+  const DB_MAX = 24;
+  const W = 820;
+  const H = 300;
+
+  onMount(() => {
+    refreshLists();
+    loadDemo();
+  });
+
+  async function refreshLists() {
+    try {
+      measurements = await listMeasurements();
+      mics = await listMics();
+    } catch (err) {
+      error = err instanceof Error ? err.message : 'Failed to load data';
+    }
+  }
+
+  async function loadDemo() {
+    error = null;
+    notice = null;
+    fit = null;
+    loading = true;
+    try {
+      curve = await getDemoMeasurement();
+      selectedId = curve.id;
+    } catch (err) {
+      error = err instanceof Error ? err.message : 'Failed to load demo';
+    } finally {
+      loading = false;
+    }
+  }
+
+  async function selectMeasurement(id: string) {
+    error = null;
+    notice = null;
+    fit = null;
+    loading = true;
+    try {
+      curve = await getMeasurement(id);
+      selectedId = id;
+    } catch (err) {
+      error = err instanceof Error ? err.message : 'Failed to load measurement';
+    } finally {
+      loading = false;
+    }
+  }
+
+  async function removeMeasurement(id: string, name: string) {
+    try {
+      await deleteMeasurement(id);
+      if (selectedId === id) {
+        selectedId = null;
+        curve = null;
+        fit = null;
+      }
+      measurements = await listMeasurements();
+      notice = `Deleted "${name}".`;
+    } catch (err) {
+      error = err instanceof Error ? err.message : 'Delete failed';
+    }
+  }
+
+  async function onCalFileChosen(event: Event) {
+    const input = event.target as HTMLInputElement;
+    const file = input.files?.[0];
+    calError = null;
+    calNotice = null;
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const summary = await uploadMicCal(text);
+      calNotice = `Calibration stored: mic ${summary.serial}, ${summary.points} points` +
+        (summary.sensFactorDb !== undefined ? ` (Sens Factor ${summary.sensFactorDb} dB)` : '') + '.';
+      mics = await listMics();
+    } catch (err) {
+      calError = err instanceof Error ? err.message : 'Upload failed';
+    } finally {
+      if (calInput) calInput.value = '';
+    }
+  }
+
+  async function removeMic(serial: string) {
+    try {
+      await deleteMic(serial);
+      mics = await listMics();
+    } catch (err) {
+      calError = err instanceof Error ? err.message : 'Delete failed';
+    }
+  }
+
+  async function runFit() {
+    if (!curve) return;
+    error = null;
+    notice = null;
+    fitting = true;
+    try {
+      fit = await fitRoom({
+        measurementId: curve.id,
+        target: { preset: targetPreset },
+      });
+      notice = `Fitted ${fit.bands.length} band${fit.bands.length === 1 ? '' : 's'} ` +
+        `(residual RMS ${fit.rmsResidualDb.toFixed(2)} dB, max ${fit.maxResidualDb.toFixed(2)} dB).`;
+    } catch (err) {
+      error = err instanceof Error ? err.message : 'Fit failed';
+    } finally {
+      fitting = false;
+    }
+  }
+
+  /** Apply the fitted bands to the live EQ (save as preset, load like PresetsPage does). */
+  async function applyToEq() {
+    if (!fit || fit.bands.length === 0) return;
+    error = null;
+    notice = null;
+    applying = true;
+    try {
+      const eqBands = fit.bands.map((b) => ({
+        enabled: true,
+        type: b.type,
+        freq: b.freqHz,
+        gain: b.gainDb,
+        q: b.q,
+      }));
+      const preamp = computeAutoPreampGain(eqBands as any);
+
+      const filterArray: Array<Record<string, any>> = fit.bands.map((b, i) => {
+        const name = `Filter${String(i + 1).padStart(2, '0')}`;
+        return {
+          [name]: {
+            type: b.type === 'LowShelf' ? 'Lowshelf' : b.type === 'HighShelf' ? 'Highshelf' : b.type,
+            freq: b.freqHz,
+            q: b.q,
+            gain: b.gainDb,
+          },
+        };
+      });
+      if (preamp !== 0) filterArray.push({ Preamp: { gain: preamp } });
+      filterArray.push({ Volume: { type: 'Volume', parameters: {} } });
+
+      const presetName = `Room correction (${targetPreset})`;
+      const presetId = 'room-correction';
+      await putConfig(presetId, { configName: presetName, filterArray } as PipelineConfig as any);
+
+      const pipelineConfig = await getConfig(presetId) as PipelineConfig;
+      const dsp = getDspInstance();
+      if (!dsp || !dsp.connected) {
+        throw new Error('Not connected to CamillaDSP');
+      }
+      const camillaConfig = pipelineConfigToCamillaDSP(pipelineConfig, dsp.config || undefined) as any;
+      dsp.config = camillaConfig;
+      const ok = await dsp.uploadConfig();
+      if (!ok) throw new Error('Failed to upload config to CamillaDSP');
+      const confirmed = dsp.config! as any;
+      clearDisabledFilters();
+      updateConfig(confirmed);
+      initializeFromConfig(confirmed);
+      setLoadedPreset(presetId, presetName);
+      router.navigate('/eq');
+    } catch (err) {
+      error = err instanceof Error ? err.message : 'Apply failed';
+    } finally {
+      applying = false;
+    }
+  }
+
+  // ----- chart geometry -----
+  const x = (f: number) => {
+    const t = (Math.log10(f) - Math.log10(F_MIN)) / (Math.log10(F_MAX) - Math.log10(F_MIN));
+    return 44 + Math.max(0, Math.min(1, t)) * (W - 56);
+  };
+  const y = (db: number) => {
+    const clamped = Math.max(DB_MIN, Math.min(DB_MAX, db));
+    return 12 + ((DB_MAX - clamped) / (DB_MAX - DB_MIN)) * (H - 32);
+  };
+
+  function curvePath(points: { freq: number; db: number }[]): string {
+    if (!points.length) return '';
+    return points.map((p, i) => `${i === 0 ? 'M' : 'L'}${x(p.freq).toFixed(1)},${y(p.db).toFixed(1)}`).join(' ');
+  }
+
+  function previewPath(preview: FitPreviewPoint[], key: 'measuredDb' | 'targetDb' | 'predictedDb'): string {
+    return curvePath(preview.map((p) => ({ freq: p.freq, db: p[key] })));
+  }
+
+  $: measuredPoints = curve ? curve.points.map((p) => ({ freq: p.freq, db: p.db })) : [];
+  $: gridFreqs = [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000];
+  $: gridDbs = [-24, -18, -12, -6, 0, 6, 12, 18, 24];
+
+  function bandTypeLabel(t: RoomBand['type']) {
+    return t === 'LowShelf' ? 'LOW SHELF' : t === 'HighShelf' ? 'HIGH SHELF' : 'PEAKING';
+  }
+</script>
+
+<div class="room-page">
+  <header class="head">
+    <h1>Room Correction</h1>
+    <p class="sub">
+      Compare a room measurement against a target curve and generate parametric EQ bands.
+      Bands are fitted here and applied to the Parametric EQ page.
+    </p>
+  </header>
+
+  {#if error}
+    <div class="banner err">{error}</div>
+  {/if}
+  {#if notice}
+    <div class="banner ok">{notice}</div>
+  {/if}
+
+  <div class="layout">
+    <!-- LEFT: measurement + mic -->
+    <aside class="side">
+      <section class="card">
+        <h2>Measurement</h2>
+        <div class="row">
+          <button class="btn" on:click={loadDemo}>Demo room</button>
+          <span class="hint">synthetic curve — no microphone needed</span>
+        </div>
+
+        {#if measurements.length > 0}
+          <h3>Saved</h3>
+          <ul class="list">
+            {#each measurements as m (m.id)}
+              <li class:active={selectedId === m.id}>
+                <button class="link" on:click={() => selectMeasurement(m.id)} title={m.name}>
+                  <span class="name">{m.name}</span>
+                  <span class="meta">{m.channel} · {m.points} pts</span>
+                </button>
+                <button class="icon danger" on:click={() => removeMeasurement(m.id, m.name)}
+                        title="Delete measurement" aria-label="Delete measurement">✕</button>
+              </li>
+            {/each}
+          </ul>
+        {:else}
+          <p class="hint">No saved measurements yet (capture comes with the microphone).</p>
+        {/if}
+      </section>
+
+      <section class="card">
+        <h2>Microphone calibration</h2>
+        <p class="hint">Upload the UMIK-1 calibration file (<code>.txt</code> from miniDSP).</p>
+        <input
+          bind:this={calInput}
+          class="file"
+          type="file"
+          accept=".txt,text/plain"
+          on:change={onCalFileChosen}
+        />
+        {#if calError}<div class="banner err small">{calError}</div>{/if}
+        {#if calNotice}<div class="banner ok small">{calNotice}</div>{/if}
+
+        {#if mics.length > 0}
+          <ul class="list">
+            {#each mics as mic (mic.serial)}
+              <li>
+                <span class="name">mic {mic.serial}</span>
+                <span class="meta">{mic.points} pts{mic.sensFactorDb !== undefined ? ` · ${mic.sensFactorDb} dB` : ''}</span>
+                <button class="icon danger" on:click={() => removeMic(mic.serial)}
+                        title="Delete calibration" aria-label="Delete calibration">✕</button>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </section>
+
+      <section class="card">
+        <h2>Target &amp; fit</h2>
+        <label class="field">
+          <span>Target curve</span>
+          <select bind:value={targetPreset}>
+            <option value="flat">Flat</option>
+            <option value="harman">Harman-ish (slight bass lift, treble tilt)</option>
+            <option value="warm">Warm (downward tilt)</option>
+          </select>
+        </label>
+        <div class="row">
+          <button class="btn primary" on:click={runFit} disabled={!curve || fitting}>
+            {fitting ? 'Fitting…' : 'Fit correction'}
+          </button>
+        </div>
+        <p class="hint">Range 20–300 Hz · up to 10 bands · boost ≤ +6 dB · cut ≤ −12 dB · narrow nulls left alone.</p>
+
+        {#if fit}
+          <h3>Result</h3>
+          {#if fit.bands.length === 0}
+            <p class="hint">No bands needed — the curve already matches the target.</p>
+          {:else}
+            <table class="bands">
+              <thead><tr><th>Type</th><th>Freq</th><th>Gain</th><th>Q</th></tr></thead>
+              <tbody>
+                {#each fit.bands as b}
+                  <tr>
+                    <td>{bandTypeLabel(b.type)}</td>
+                    <td>{b.freqHz} Hz</td>
+                    <td class:neg={b.gainDb < 0} class:pos={b.gainDb > 0}>{b.gainDb > 0 ? '+' : ''}{b.gainDb} dB</td>
+                    <td>{b.q}</td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+            <div class="row">
+              <button class="btn primary" on:click={applyToEq} disabled={applying}>
+                {applying ? 'Applying…' : 'Apply to EQ'}
+              </button>
+            </div>
+            <p class="hint">Saves this as the <strong>room-correction</strong> preset and loads it on the Parametric EQ page
+              (preamp is calculated automatically).</p>
+          {/if}
+        {/if}
+      </section>
+    </aside>
+
+    <!-- RIGHT: chart -->
+    <section class="card chart-card">
+      <h2>{curve ? curve.name : 'No measurement'}</h2>
+      <svg viewBox="0 0 {W} {H}" class="chart" role="img" aria-label="Frequency response chart">
+        <!-- grid -->
+        {#each gridFreqs as f}
+          <line x1={x(f)} y1="12" x2={x(f)} y2={H - 20} class="vline" class:major={f === 100 || f === 1000 || f === 10000} />
+          <text x={x(f)} y={H - 6} class="axis" text-anchor="middle">
+            {f >= 1000 ? `${f / 1000}k` : f}
+          </text>
+        {/each}
+        {#each gridDbs as db}
+          <line x1="44" y1={y(db)} x2={W - 12} y2={y(db)} class="hline" class:zero={db === 0} />
+          {#if db % 12 === 0}
+            <text x="38" y={y(db) + 3} class="axis" text-anchor="end">{db > 0 ? `+${db}` : db}</text>
+          {/if}
+        {/each}
+
+        {#if fit}
+          <path d={previewPath(fit.preview, 'targetDb')} class="line target" />
+          <path d={previewPath(fit.preview, 'measuredDb')} class="line measured" />
+          <path d={previewPath(fit.preview, 'predictedDb')} class="line predicted" />
+        {:else if curve}
+          <path d={curvePath(measuredPoints)} class="line measured" />
+        {/if}
+      </svg>
+      <div class="legend">
+        {#if curve}
+          <span class="key"><i class="sw measured"></i>Measured</span>
+        {/if}
+        {#if fit}
+          <span class="key"><i class="sw target"></i>Target</span>
+          <span class="key"><i class="sw predicted"></i>Predicted after fit</span>
+        {/if}
+      </div>
+    </section>
+  </div>
+</div>
+
+<style>
+  .room-page {
+    padding: 20px 24px 40px;
+    max-width: 1280px;
+    color: var(--ui-text);
+    font-size: 13px;
+  }
+  .head h1 {
+    margin: 0 0 4px;
+    font-size: 1.35rem;
+    font-weight: 600;
+  }
+  .head .sub {
+    margin: 0 0 16px;
+    color: var(--ui-text-muted);
+    max-width: 70ch;
+  }
+  .layout {
+    display: grid;
+    grid-template-columns: minmax(320px, 380px) minmax(0, 1fr);
+    gap: 16px;
+    align-items: start;
+  }
+  @media (max-width: 900px) {
+    .layout { grid-template-columns: 1fr; }
+  }
+  .side {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .card {
+    background: var(--ui-panel);
+    border: 1px solid var(--ui-border);
+    border-radius: 8px;
+    padding: 12px 14px;
+  }
+  .card h2 {
+    margin: 0 0 8px;
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--ui-text-muted);
+  }
+  .card h3 {
+    margin: 12px 0 6px;
+    font-size: 0.68rem;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--ui-text-dim);
+  }
+  .row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .hint {
+    color: var(--ui-text-dim);
+    font-size: 11px;
+    line-height: 1.45;
+    margin: 6px 0 0;
+  }
+  .btn {
+    background: var(--ui-panel-2);
+    border: 1px solid var(--ui-border);
+    color: var(--ui-text);
+    border-radius: 6px;
+    padding: 6px 12px;
+    cursor: pointer;
+    font: inherit;
+  }
+  .btn:hover:not(:disabled) { border-color: var(--ui-text-dim); }
+  .btn.primary {
+    background: var(--teal);
+    border-color: transparent;
+    color: #06201c;
+    font-weight: 600;
+  }
+  .btn:disabled { opacity: 0.5; cursor: default; }
+  .file {
+    margin: 6px 0 0;
+    font-size: 11px;
+    color: var(--ui-text-muted);
+    max-width: 100%;
+  }
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-bottom: 10px;
+  }
+  .field span { font-size: 11px; color: var(--ui-text-muted); }
+  .field select {
+    background: var(--ui-bg);
+    color: var(--ui-text);
+    border: 1px solid var(--ui-border);
+    border-radius: 6px;
+    padding: 6px;
+    font: inherit;
+  }
+  .list {
+    list-style: none;
+    margin: 8px 0 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .list li {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 8px;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.03);
+  }
+  .list li.active { background: rgba(0, 212, 184, 0.12); }
+  .list .link {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    background: none;
+    border: none;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    padding: 0;
+    text-align: left;
+    min-width: 0;
+  }
+  .list .name { font-size: 12px; }
+  .list .meta { font-size: 10px; color: var(--ui-text-dim); }
+  .icon {
+    background: none;
+    border: none;
+    color: var(--ui-text-dim);
+    cursor: pointer;
+    padding: 2px 4px;
+    font-size: 12px;
+    flex: none;
+  }
+  .icon.danger:hover { color: #ff7b72; }
+  .banner {
+    border-radius: 6px;
+    padding: 7px 10px;
+    margin-bottom: 10px;
+    font-size: 12px;
+  }
+  .banner.small { margin: 6px 0 0; font-size: 11px; }
+  .banner.err { background: rgba(255, 90, 80, 0.14); color: #ffb4ae; }
+  .banner.ok { background: rgba(0, 212, 184, 0.12); color: #b8f5ec; }
+  .bands {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 11px;
+    margin-top: 4px;
+  }
+  .bands th {
+    text-align: left;
+    font-weight: 600;
+    color: var(--ui-text-dim);
+    padding: 3px 4px;
+    border-bottom: 1px solid var(--ui-border);
+  }
+  .bands td { padding: 3px 4px; border-bottom: 1px solid rgba(255, 255, 255, 0.04); }
+  .bands td.neg { color: #8ecbff; }
+  .bands td.pos { color: var(--lime); }
+  .chart-card { min-height: 320px; }
+  .chart {
+    width: 100%;
+    height: auto;
+    display: block;
+    background: var(--ui-bg);
+    border-radius: 6px;
+  }
+  .vline { stroke: var(--grid-line); }
+  .vline.major { stroke: var(--grid-line-major); }
+  .hline { stroke: var(--grid-line); }
+  .hline.zero { stroke: var(--zero-line); }
+  .axis {
+    fill: var(--ui-text-dim);
+    font-size: 9px;
+  }
+  .line { fill: none; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round; }
+  .line.measured { stroke: #9aa7b8; }
+  .line.target { stroke: var(--amber); stroke-dasharray: 5 4; }
+  .line.predicted { stroke: var(--teal); }
+  .legend {
+    display: flex;
+    gap: 14px;
+    margin-top: 8px;
+    font-size: 11px;
+    color: var(--ui-text-muted);
+  }
+  .key { display: inline-flex; align-items: center; gap: 5px; }
+  .sw { display: inline-block; width: 14px; height: 3px; border-radius: 2px; }
+  .sw.measured { background: #9aa7b8; }
+  .sw.target { background: var(--amber); }
+  .sw.predicted { background: var(--teal); }
+</style>
