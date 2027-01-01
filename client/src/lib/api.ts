@@ -488,3 +488,16 @@ export async function deleteRoomTarget(id: string): Promise<void> {
   const response = await fetch(`/api/room-targets/${encodeURIComponent(id)}`, { method: 'DELETE' });
   if (!response.ok) throw new ApiError(response.status, `Delete failed (${response.status})`);
 }
+
+export async function averageMeasurements(ids: string[], name: string): Promise<{ id: string; name: string; points: number }> {
+  const response = await fetch('/api/measurements/average', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ids, name }),
+  });
+  const body = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new ApiError(response.status, errorMessage(body, `Average failed (${response.status})`));
+  }
+  return body as { id: string; name: string; points: number };
+}

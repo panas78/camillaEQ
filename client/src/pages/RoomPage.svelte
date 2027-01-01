@@ -8,7 +8,7 @@
   import { router } from '../lib/router';
   import { computeAutoPreampGain } from '../dsp/autoPreamp';
   import {
-    listMeasurements, getMeasurement, getDemoMeasurement, deleteMeasurement, fitRoom,
+    listMeasurements, getMeasurement, getDemoMeasurement, deleteMeasurement, fitRoom, averageMeasurements,
     listMics, uploadMicCal, deleteMic, putConfig, getConfig,
     type MeasurementMeta, type MeasurementCurve, type MicCalSummary,
     type RoomBand, type FitResponse, type FitPreviewPoint,
@@ -44,6 +44,9 @@
   let calNotice: string | null = null;
   let calInput: HTMLInputElement;
   let calLabel = '';
+  let checkedIds: string[] = [];
+  let mmmName = '';
+  let averaging = false;
 
   const F_MIN = 20;
   const F_MAX = 20000;
@@ -94,6 +97,33 @@
       error = err instanceof Error ? err.message : 'Failed to load measurement';
     } finally {
       loading = false;
+    }
+  }
+
+  function toggleChecked(id: string) {
+    checkedIds = checkedIds.includes(id) ? checkedIds.filter((x) => x !== id) : [...checkedIds, id];
+  }
+
+  async function averageChecked() {
+    error = null;
+    notice = null;
+    if (checkedIds.length < 2) {
+      error = 'Select at least two measurements to average.';
+      return;
+    }
+    averaging = true;
+    try {
+      const name = mmmName.trim() || `MMM average (${checkedIds.length} points)`;
+      const res = await averageMeasurements(checkedIds, name);
+      measurements = await listMeasurements();
+      checkedIds = [];
+      mmmName = '';
+      notice = `Averaged ${res.points} points → "${res.name}".`;
+      await selectMeasurement(res.id);
+    } catch (err) {
+      error = err instanceof Error ? err.message : 'Average failed';
+    } finally {
+      averaging = false;
     }
   }
 
@@ -373,6 +403,9 @@
           <ul class="list">
             {#each measurements as m (m.id)}
               <li class:active={selectedId === m.id}>
+                <input type="checkbox" class="check" checked={checkedIds.includes(m.id)}
+                       on:change={() => toggleChecked(m.id)}
+                       title="Select for multi-point averaging" aria-label={`Select ${m.name} for averaging`} />
                 <button class="link" on:click={() => selectMeasurement(m.id)} title={m.name}>
                   <span class="name">{m.name}</span>
                   <span class="meta">{m.channel} · {m.points} pts</span>
@@ -382,6 +415,17 @@
               </li>
             {/each}
           </ul>
+          {#if measurements.length >= 2}
+            <div class="row mmm-row">
+              <input class="text" placeholder="Averaged name (optional)" bind:value={mmmName} />
+              <button class="btn" on:click={averageChecked} disabled={checkedIds.length < 2 || averaging}
+                      title="Power-average the checked measurements (moving microphone method)">
+                {averaging ? 'Averaging…' : `Average (MMM)${checkedIds.length ? ` · ${checkedIds.length}` : ''}`}
+              </button>
+            </div>
+            <p class="hint">Multi-point (moving mic) averaging: check 2+ measurements and average them —
+              magnitudes are power-averaged, so dips read like a listener moving around the seat.</p>
+          {/if}
         {:else}
           <p class="hint">No saved measurements yet (capture comes with the microphone).</p>
         {/if}
@@ -680,6 +724,9 @@
     box-sizing: border-box;
   }
   .target-actions { margin-top: 6px; }
+  .mmm-row { margin-top: 8px; }
+  .mmm-row .text { flex: 1; min-width: 90px; }
+  .check { accent-color: var(--teal); flex: none; cursor: pointer; }
   .target-actions .text { flex: 1; min-width: 100px; }
   .file {
     margin: 6px 0 0;

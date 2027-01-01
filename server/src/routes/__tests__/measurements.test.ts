@@ -168,3 +168,79 @@ describe('room measurement routes', () => {
     expect(res.statusCode).toBe(400);
   });
 });
+
+describe('multi-point averaging (MMM)', () => {
+  let app: FastifyInstance;
+  let dataDir: string;
+  const originalConfigDir = process.env.CONFIG_DIR;
+
+  beforeAll(async () => {
+    dataDir = await mkdtemp(join(tmpdir(), 'ceq-mmm-'));
+    process.env.CONFIG_DIR = dataDir;
+    app = Fastify({ logger: false, bodyLimit: 1024 * 1024 });
+    registerMeasurementsRoutes(app);
+    await app.ready();
+  });
+
+  afterAll(async () => {
+    await app.close();
+    if (originalConfigDir === undefined) delete process.env.CONFIG_DIR;
+    else process.env.CONFIG_DIR = originalConfigDir;
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  const mkPoints = (dbAt: (f: number) => number) => {
+    const grid = Array.from({ length: 60 }, (_, i) => 20 * Math.pow(2, i / 8));
+    return grid.map((f) => ({ freq: Math.round(f * 100) / 100, db: dbAt(f) }));
+  };
+
+  it('power-averages two measurements instead of averaging dB', async () => {
+    // A: +10 dB bump at 100 Hz, flat elsewhere. B: flat. A dB-average would
+    // give +5 dB at 100 Hz; the power average is 10·log10((10+1)/2) = 7.4 dB.
+    const bump = (f: number) => 10 * Math.exp(-Math.pow(Math.log2(f / 100), 2) / 0.05);
+    await app.inject({ method: 'POST', url: '/api/measurements',
+      payload: { id: 'p-a', name: 'A', points: mkPoints(bump) } });
+    await app.inject({ method: 'POST', url: '/api/measurements',
+      payload: { id: 'p-b', name: 'B', points: mkPoints(() => 0) } });
+
+    const res = await app.inject({ method: 'POST', url: '/api/measurements/average',
+      payload: { ids: ['p-a', 'p-b'], name: 'MMM pair' } });
+    expect(res.statusCode).toBe(201);
+    const body = JSON.parse(res.body);
+    expect(body.points).toBeGreaterThan(100);
+
+    const stored = JSON.parse((await app.inject({ method: 'GET', url: `/api/measurements/${body.id}` })).body);
+    const at100 = stored.points.reduce((b: any, p: any) => Math.abs(p.freq - 100) < Math.abs(b.freq - 100) ? p : b);
+    // Power average of +10 dB and 0 dB → ≈7.4 dB, clearly above the dB average of 5
+    expect(at100.db).toBeGreaterThan(6.2);
+    expect(at100.db).toBeLessThan(8.2);
+    // far from the bump both are 0 dB → average is 0 dB
+    const at1000 = stored.points.reduce((b: any, p: any) => Math.abs(p.freq - 1000) < Math.abs(b.freq - 1000) ? p : b);
+    expect(Math.abs(at1000.db)).toBeLessThan(0.3);
+    await app.inject({ method: 'DELETE', url: `/api/measurements/${body.id}` });
+  });
+
+  it('needs at least two ids', async () => {
+    const res = await app.inject({ method: 'POST', url: '/api/measurements/average',
+      payload: { ids: ['p-a'], name: 'one' } });
+    expect(res.statusCode).toBe(400);
+  });
+
+  it('rejects a missing measurement', async () => {
+    const res = await app.inject({ method: 'POST', url: '/api/measurements/average',
+      payload: { ids: ['p-a', 'nope'], name: 'bad' } });
+    expect(res.statusCode).toBe(404);
+  });
+
+  it('averages the demo measurement with itself to the same curve', async () => {
+    const res = await app.inject({ method: 'POST', url: '/api/measurements/average',
+      payload: { ids: ['demo-room', 'demo-room'], name: 'self' } });
+    expect(res.statusCode).toBe(201);
+    const body = JSON.parse(res.body);
+    const stored = JSON.parse((await app.inject({ method: 'GET', url: `/api/measurements/${body.id}` })).body);
+    const demo = JSON.parse((await app.inject({ method: 'GET', url: '/api/measurements/demo' })).body);
+    const near = (pts: any[], f: number) => pts.reduce((b: any, p: any) => Math.abs(p.freq - f) < Math.abs(b.freq - f) ? p : b);
+    expect(near(stored.points, 55).db).toBeCloseTo(near(demo.points, 55).db, 0);
+    await app.inject({ method: 'DELETE', url: `/api/measurements/${body.id}` });
+  });
+});

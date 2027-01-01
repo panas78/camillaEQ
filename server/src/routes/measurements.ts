@@ -4,6 +4,8 @@ import { fitRoomCorrection, DEFAULT_FIT_CONSTRAINTS, FIT_MODE_PRESETS, type FitC
 import { targetDb, TARGET_PRESETS, type TargetOptions, type TargetPreset } from '../dsp/targetCurve.js';
 import { sumResponseDb, type RoomBand } from '../dsp/response.js';
 import { logGrid, type MeasurementV1, type MeasurementPoint } from '../dsp/measurementSchema.js';
+import { averageMmM, AverageError } from '../dsp/averageMmm.js';
+import { AppError, ErrorCode } from '../types/errors.js';
 
 const DEMO_ID = 'demo-room';
 
@@ -177,6 +179,56 @@ export function registerMeasurementsRoutes(app: FastifyInstance): void {
     };
     const savedId = await lib.saveMeasurement(measurement);
     return reply.status(201).send({ id: savedId, name: measurement.name, points: body.points.length });
+  });
+
+  // Multi-point averaging (MMM): power-average several measurements into one
+  app.post('/api/measurements/average', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['ids', 'name'],
+        properties: {
+          ids: { type: 'array', items: { type: 'string' }, minItems: 2 },
+          name: { type: 'string', minLength: 1 },
+          id: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+    },
+  }, async (request, reply) => {
+    const { ids, name, id } = request.body as { ids: string[]; name: string; id?: string };
+
+    const curves = [];
+    for (const mid of ids) {
+      const m = mid === DEMO_ID ? buildDemoMeasurement() : await lib.getMeasurement(mid);
+      curves.push({ freq: m.points.map((p) => p.freq), db: m.points.map((p) => p.db) });
+    }
+
+    let points: MeasurementPoint[];
+    try {
+      points = averageMmM(curves);
+    } catch (err) {
+      if (err instanceof AverageError) {
+        throw new AppError(err.message, ErrorCode.ERR_BAD_REQUEST, 400);
+      }
+      throw err;
+    }
+
+    const now = new Date();
+    const measurement: MeasurementV1 = {
+      schemaVersion: 1,
+      id: id || `mmm-${now.toISOString().replace(/[:.]/g, '-')}`,
+      name: name.trim(),
+      createdAt: now.toISOString(),
+      channel: 'mono',
+      sweep: { fStart: 20, fEnd: 20000, durationSec: 5.5, sampleRate: 48000 },
+      mic: { device: 'mmm', calibrationFile: 'multi-point average' },
+      levels: { peakDb: 0, noiseFloorDb: -100 },
+      points,
+      sampleRate: 48000,
+    };
+    const savedId = await lib.saveMeasurement(measurement);
+    return reply.status(201).send({ id: savedId, name: measurement.name, points: points.length });
   });
 
   app.get('/api/measurements/:id', async (request) => {
